@@ -356,7 +356,7 @@ Describe 'Entry precedence and source encoding' {
         foreach ($name in $standard) {
             $aggressive | Should -Contain $name
         }
-        @($aggressive | Where-Object { $_ -notin $standard }) | Should -Be @('Prefetch', 'DISM', 'Event Logs + Font Cache', 'Package Maintenance')
+        @($aggressive | Where-Object { $_ -notin $standard }) | Should -Be @('Prefetch', 'DISM', 'Event Logs + Font Cache', 'Package Maintenance', 'Aggressive Targets')
     }
     It 'runs ReportPath twice through the entry point and preserves the first report' {
         Mock Find-OrphanFolders { @() } -ModuleName Bakunawa.Bootstrap

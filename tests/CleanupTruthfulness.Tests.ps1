@@ -19,6 +19,7 @@ Describe 'Cleanup truthfulness: reported bytes match what was deleted' {
             $script:TaskCleared = 0
             $script:TaskSkipped = 0
         }
+        & (Get-Module Bakunawa.Core) { $script:SkippedItems = @() }
     }
 
     It 'raises an error instead of reporting success when a file cannot be deleted' {
@@ -50,5 +51,18 @@ Describe 'Cleanup truthfulness: reported bytes match what was deleted' {
         Measure-AndClear -Path $cache -Category 'Probe' | Should -BeTrue
         InModuleScope Bakunawa.Cleanup { $script:TaskBytes } | Should -Be 3072
         @(Get-ChildItem -LiteralPath $cache -Force).Count | Should -Be 0
+    }
+
+    It 'records a skip entry when a cache root is already processed' {
+        $cache = Join-Path $root 'twice'
+        $null = New-Item -ItemType Directory -Path $cache -Force
+        [IO.File]::WriteAllBytes((Join-Path $cache 'x.bin'), (New-Object byte[] 512))
+        [IO.File]::WriteAllBytes((Join-Path $cache 'y.bin'), (New-Object byte[] 256))
+
+        $first = Measure-AndClear -Path $cache -Category 'Probe'
+        $first | Should -BeTrue
+        $second = Measure-AndClear -Path $cache -Category 'Probe'
+        $second | Should -BeFalse
+        @(Get-CoreSkippedItems | Where-Object Target -eq $cache).Count | Should -BeGreaterOrEqual 1
     }
 }

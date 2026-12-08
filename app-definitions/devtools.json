@@ -429,13 +429,5 @@
     "locations": [
       { "env": "USERPROFILE", "path": ".playwright-mcp" }
     ]
-  },
-  {
-    "name": "jtest2-temps",
-    "process": null,
-    "category": "Dev Caches",
-    "locations": [
-      { "env": "TEMP", "path": "jtest2" }
-    ]
   }
 ]

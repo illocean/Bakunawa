@@ -476,6 +476,19 @@ function Update-ReclaimableTotal {
     $script:ReclaimResult
 }
 
+# Disposes the background measurement runspace if it is still alive. The menu
+# calls this on quit so a runspace is never orphaned when the user leaves before
+# the measurement lands.
+function Stop-ReclaimableMeasure {
+    [CmdletBinding()]
+    param()
+    if ($script:ReclaimShell) {
+        try { $script:ReclaimShell.Dispose() } catch { }
+        $script:ReclaimShell = $null
+    }
+    $script:ReclaimPending = $null
+}
+
 function Get-ReclaimableLabel {
     [CmdletBinding()]
     param()
@@ -617,7 +630,7 @@ function Show-Menu {
             Start-Sleep -Milliseconds 500
             continue
         }
-        if (-not $action.Mode) { return }
+        if (-not $action.Mode) { Stop-ReclaimableMeasure; return }
         switch ($action.Mode) {
             'Standard'   { Invoke-LoggedOperation -Mode Standard   -Action { Show-CleanupResult (Invoke-CleanupRun 'Standard') } }
             'Aggressive' { Invoke-LoggedOperation -Mode Aggressive -Action { Show-CleanupResult (Invoke-CleanupRun 'Aggressive') } }
@@ -696,6 +709,7 @@ Export-ModuleMember -Function @(
     'Get-UiLayout',
     'Get-UiSeverityColor',
     'Start-ReclaimableMeasure',
+    'Stop-ReclaimableMeasure',
     'Update-ReclaimableTotal',
     'Show-AppLogo',
     'Get-ThemedGlyph',

@@ -33,6 +33,8 @@ namespace Bakunawa {
         public static string PathIssue(string path) {
             if (String.IsNullOrWhiteSpace(path)) return "Empty path";
             path = path.Replace('/', '\\');
+            // Reject .. segments: Path.GetFullPath would resolve them to an ancestor, bypassing the root check.
+            if (path.IndexOf("..", StringComparison.Ordinal) >= 0) return "Parent traversal (..) is not allowed: " + path;
             if (!path.StartsWith("C:\\", StringComparison.OrdinalIgnoreCase) || path.IndexOf(':', 2) >= 0) return "C: only; absolute local paths required";
             try {
                 string full = Path.GetFullPath(path);

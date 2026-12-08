@@ -130,7 +130,13 @@ function Show-OrphanScanResults {
         $choice = (Read-Host 'Review').Trim()
         $command = $choice.ToUpperInvariant()
         if ($command -eq 'Q') { return }
-        elseif ($command -eq 'N') { $page = [math]::Min([math]::Ceiling($findings.Count / $pageSize) - 1, $page + 1); continue }
+        elseif ($command -eq 'N') {
+            # An empty finding list has no next page: Ceiling(0/size)-1 is -1, which
+            # would otherwise index from the end of the array on the next loop.
+            if ($findings.Count -eq 0) { Write-ReviewLine 'No findings to page through.'; continue }
+            $maxPage = [math]::Max(0, [math]::Ceiling($findings.Count / $pageSize) - 1)
+            $page = [math]::Min($maxPage, $page + 1); continue
+        }
         elseif ($command -eq 'P') { $page = [math]::Max(0, $page - 1); continue }
         elseif ($command -eq 'E') {
                 $destination = Read-Host 'Report file path (.json)'

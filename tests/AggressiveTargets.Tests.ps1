@@ -339,6 +339,9 @@ Describe 'Package Maintenance task wiring' {
     }
 
     It 'measures Package Maintenance instead of reporting it as unmeasured' {
+        # Stays live on purpose: this drives the real Package Maintenance
+        # measurement arm against a seeded Downloads fixture and asserts Status,
+        # EstimatedBytes and FileCount. A fixed fixture would make it vacuous.
         Mock -ModuleName Bakunawa.Cleanup Join-EnvPath { return $null }
         $script:fixtureDownloads = Join-Path $TestDrive 'downloads_measure'
         New-FixtureDir $script:fixtureDownloads | Out-Null

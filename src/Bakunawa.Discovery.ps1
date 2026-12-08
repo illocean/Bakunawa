@@ -26,9 +26,12 @@ function Initialize-CleanupState {
     [CmdletBinding()]
     param([hashtable]$Config, [string[]]$ScanRoot, [string[]]$ExtraExcludePath,
         [switch]$VerboseScan, [switch]$Aggressive, [string]$ModeName)
-    if ($PSBoundParameters.ContainsKey('VerboseScan')) { $script:VerboseScan = [bool]$VerboseScan }
-    elseif ($script:SessionScope) { $script:VerboseScan = [bool]$script:SessionScope.VerboseScan }
-    if ($PSBoundParameters.ContainsKey('Aggressive')) { $script:IsAggressive = [bool]$Aggressive }
+    $script:VerboseScan = if ($PSBoundParameters.ContainsKey('VerboseScan')) { [bool]$VerboseScan }
+        elseif ($script:SessionScope) { [bool]$script:SessionScope.VerboseScan }
+        else { $false }
+    $script:IsAggressive = if ($PSBoundParameters.ContainsKey('Aggressive')) { [bool]$Aggressive }
+        elseif ($script:SessionScope) { [bool]$script:SessionScope.IsAggressive }
+        else { $false }
     if (-not $Config -and $script:SessionScope) { $Config = $script:SessionScope.Config }
     if (-not $Config) { $Config = Get-UserConfig }
     $script:CleanupConfig = $Config

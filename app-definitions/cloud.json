@@ -10,15 +10,6 @@
     ]
   },
   {
-    "name": "OneDrive (Business)",
-    "process": "OneDrive",
-    "category": "Cloud Sync",
-    "locations": [
-      { "env": "LOCALAPPDATA", "path": "Microsoft/OneDrive/logs" },
-      { "env": "LOCALAPPDATA", "path": "Microsoft/OneDrive/TelemetryCache" }
-    ]
-  },
-  {
     "name": "Google Drive",
     "process": "Google Drive",
     "category": "Cloud Sync",

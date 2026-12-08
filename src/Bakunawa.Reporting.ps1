@@ -107,7 +107,8 @@ function Write-ReportRow {
     $indent = ' ' * $script:UiGutter
     # A rule wider than the window wraps, so the report never claims more room
     # than the terminal has (and never uses the whole screen on a wide one).
-    $width = [math]::Max(20, [math]::Min(100, (Get-UiLayout).Content - $script:UiGutter))
+    # 8 is the narrowest readable column; below that the report is unreadable anyway.
+    $width = [math]::Max(8, [math]::Min(100, (Get-UiLayout).Content - $script:UiGutter))
     # A path is one token: wrapping it mid-name makes it unreadable, so a raw
     # row is printed whole and the terminal decides where it ends.
     if ($Raw) {
@@ -119,7 +120,9 @@ function Write-ReportRow {
         $break = $plain.LastIndexOf(' ', $width)
         if ($break -lt [int]($width / 2)) { $break = $width }
         Write-Host ($indent + $plain.Substring(0, $break)) -ForegroundColor $Color
-        $plain = $indent + '     ' + $plain.Substring($break).TrimStart(' ')
+        # Store the remainder bare: the loop re-adds $indent on the next pass, so
+        # carrying it here would indent every wrapped line twice.
+        $plain = $plain.Substring($break).TrimStart(' ')
         $width -= ($script:UiGutter + 5)
     }
     Write-Host ($indent + $plain) -ForegroundColor $Color
@@ -130,7 +133,8 @@ function Write-ReportRow {
 function Write-ReportTitle {
     param([string]$Title, [string]$Meta = '')
     Write-ScanLogText ($Title + $(if ($Meta) { "  $Meta" } else { '' }))
-    $width = [math]::Max(20, [math]::Min(100, (Get-UiLayout).Content - $script:UiGutter))
+    # 8 is the narrowest readable column; below that the report is unreadable anyway.
+    $width = [math]::Max(8, [math]::Min(100, (Get-UiLayout).Content - $script:UiGutter))
     $left = "── $Title "
     $right = if ($Meta) { " $Meta ──" } else { ' ──' }
     $fill = [math]::Max(2, $width - $left.Length - $right.Length)

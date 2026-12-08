@@ -573,7 +573,12 @@ function Measure-AndClear {
         return $false
     }
     $Path = [IO.Path]::GetFullPath($Path).TrimEnd('\')
-    if ($script:ProcessedCacheRoots -and $script:ProcessedCacheRoots.Contains($Path)) { return $false }
+    if ($script:ProcessedCacheRoots -and $script:ProcessedCacheRoots.Contains($Path)) {
+        Register-SkippedItem -Reason 'Already processed in this run' -Target $Path
+        $script:TaskSkipped++
+        Add-CleanupRecord -Path $Path -Category $Category -Reason 'already-processed' -Detail 'Root was cleared earlier in this run'
+        return $false
+    }
     foreach ($busy in $script:BusyCachePaths) {
         if ([Bakunawa.Scanner]::Within($Path, $busy) -or [Bakunawa.Scanner]::Within($busy, $Path)) {
             Register-SkippedItem -Reason 'Close the owning app to clean this cache' -Target $Path
@@ -659,6 +664,9 @@ function Get-CleanupTasks {
         $null = $tasks.Add([PSCustomObject]@{ Name = 'DISM' })
         $null = $tasks.Add([PSCustomObject]@{ Name = 'Event Logs + Font Cache' })
         $null = $tasks.Add([PSCustomObject]@{ Name = 'Package Maintenance' })
+        # Explicit Aggressive targets: Hermes, Chromium/Brave Default profiles,
+        # Teams EBWebView profiles, uv archive environments and OmniRoute call logs.
+        $null = $tasks.Add([PSCustomObject]@{ Name = 'Aggressive Targets' })
     }
     return @($tasks)
 }
@@ -950,8 +958,19 @@ function Get-CleanupPotential {
                     $count++
                 }
             }
+            'Aggressive Targets' {
+                # Mirror Clear-AggressiveTargets: measure only the disposable bytes.
+                $agg = Get-AggressiveTargetsPotential
+                $bytes += [long]$agg.Bytes
+                $count += [int]$agg.Count
+            }
             'GPU/Shell Caches' {
-                foreach ($g in @((Join-EnvPath 'LOCALAPPDATA' 'Microsoft' 'Windows' 'DXCache'))) {
+                # Must mirror Clear-GpuAndShellCaches.
+                foreach ($g in @((Join-EnvPath 'LOCALAPPDATA' 'NVIDIA' 'DXCache'),
+                                  (Join-EnvPath 'LOCALAPPDATA' 'NVIDIA' 'GLCache'),
+                                  (Join-EnvPath 'LOCALAPPDATA' 'AMD' 'DxCache'),
+                                  (Join-EnvPath 'LOCALAPPDATA' 'AMD' 'VkCache'),
+                                  (Join-EnvPath 'LOCALAPPDATA' 'D3DSCache'))) {
                     if ($g -and (Test-Path -LiteralPath $g -PathType Container)) {
                         $bytes += Get-DirectorySize $g
                         $count++
@@ -1011,7 +1030,8 @@ function Get-CleanupPotential {
                 try {
                     $orphanFindings = Find-OrphanFolders
                     if ($orphanFindings) {
-                        foreach ($orphan in $orphanFindings) {
+                        # Mirror Clear-CachedOrphans' eligibility gate; Tier2/3 findings without evidence are not deleted.
+                        foreach ($orphan in @($orphanFindings | Where-Object { $_.SafeDelete -and $_.EvidenceRule })) {
                             $bytes += $orphan.Size
                             $count++
                         }
@@ -1141,7 +1161,10 @@ function Test-DirectoryFullyStale {
     param([AllowEmptyString()][string]$Path)
     if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Container)) { return $false }
     $cutoff = (Get-Date).AddDays(-(Get-TransientAgeDays))
-    $children = @(Get-ChildItem -LiteralPath $Path -Force -ErrorAction SilentlyContinue)
+    # An un-enumerable directory (access denied, etc.) cannot be proven stale, so treat
+    # it as not-fully-stale rather than sweeping it on a vacuous "every child is old".
+    try { $children = @(Get-ChildItem -LiteralPath $Path -Force -ErrorAction Stop) }
+    catch { return $false }
     if ($children.Count -eq 0) { return $true }
     foreach ($child in $children) { if ($child.LastWriteTime -ge $cutoff) { return $false } }
     return $true
@@ -1204,24 +1227,6 @@ function Clear-ChromiumCaches {
     [CmdletBinding()]
     param([AllowEmptyString()][string]$UserDataRoot, [AllowEmptyString()][string]$Label)
     $cat = 'Browser Caches'; $n = 0
-
-    # If no UserDataRoot provided, scan default Chromium locations
-    if ([string]::IsNullOrWhiteSpace($UserDataRoot)) {
-        $chromiumPaths = @(
-            (Join-EnvPath 'LOCALAPPDATA' 'Google' 'Chrome' 'User Data'),
-            (Join-EnvPath 'LOCALAPPDATA' 'Microsoft' 'Edge' 'User Data'),
-            (Join-EnvPath 'LOCALAPPDATA' 'BraveSoftware' 'Brave-Browser' 'User Data'),
-            (Join-EnvPath 'APPDATA' 'Opera Software' 'Opera Stable'),
-            (Join-EnvPath 'LOCALAPPDATA' 'Vivaldi' 'User Data')
-        )
-        foreach ($path in $chromiumPaths) {
-            if (Test-Path -LiteralPath $path -PathType Container) {
-                $result = Clear-ChromiumCaches -UserDataRoot $path -Label (Split-Path -Leaf $path)
-                $n += $result
-            }
-        }
-        return $n
-    }
 
     if (-not [Bakunawa.Scanner]::IsAllowedPath($UserDataRoot) -or -not (Test-Path -LiteralPath $UserDataRoot -PathType Container)) { return 0 }
     $running = if ($script:RunningProcesses) { $script:RunningProcesses } else { Get-RunningProcessNames }
@@ -1419,14 +1424,7 @@ function Clear-GpuAndShellCaches {
 function Clear-RecycleBinSafe {
     [CmdletBinding()]
     param()
-    if ($script:Planning) {
-        try {
-            foreach ($directory in @(Get-ChildItem -LiteralPath 'C:\$Recycle.Bin' -Directory -Force -ErrorAction Stop)) {
-                $null = Measure-AndClear -Path $directory.FullName -Category 'Recycle Bin'
-            }
-        } catch { Register-CleanupError -Path 'C:\$Recycle.Bin' -Category 'Recycle Bin' -Message $_.Exception.Message }
-        return $true
-    }
+    # Recycle Bin is cleared only in the execution phase via Clear-RecycleBin; the planning pass measures its size in Get-CleanupPotential's 'Recycle Bin' arm.
     try {
         if (-not $script:IsPreview) {
             Clear-RecycleBin -DriveLetter C -Force -ErrorAction Stop
@@ -1590,6 +1588,523 @@ function Clear-ThumbnailCache {
     return $n
 }
 
+# ---------------------------------------------------------------------------
+# Aggressive Targets (Aggressive mode only)
+#
+# These are the exact directories the Aggressive profile must account for. Each
+# requested target is resolved, evaluated and reported with one of the statuses
+# the run report understands:
+#   Cleaned   -> the target's disposable contents (or the entry itself) were removed
+#   Not Found -> the target does not exist at its resolved location
+#   In Use    -> an owning process holds the target, or a live archive owns it
+#   Deferred  -> cleanup could not proceed safely; the exact reason is reported
+#   Failed    -> an actual delete/inspect operation failed; the error is reported
+# A missing directory is never counted as a delete and a locked one never drops
+# out of the report. Every helper below stays inside a validated application root
+# and never expands a target into its parent.
+# ---------------------------------------------------------------------------
+
+# Resolve one application root via environment variables, then return its full
+# path only when it exists as a directory. Never falls back to a whole-drive scan.
+function Resolve-TargetRoot {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string[]]$Segments)
+    $root = Get-EnvPath $Segments[0]
+    if (-not $root) { return $null }
+    $path = $root
+    for ($i = 1; $i -lt $Segments.Count; $i++) { $path = Join-Path $path $Segments[$i] }
+    try { $path = [IO.Path]::GetFullPath($path).TrimEnd('\') } catch { return $null }
+    return $path
+}
+
+# Record a non-cleaned status for a target in both report sinks (the SkippedItems
+# list and the per-category CandidateRecords), so the target always appears.
+function Register-TargetStatus {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][string]$Category,
+        [Parameter(Mandatory)][ValidateSet('not found','in use','deferred','protected')][string]$Reason,
+        [Parameter(Mandatory)][string]$Detail,
+        [Nullable[long]]$Bytes
+    )
+    Register-SkippedItem -Reason $Detail -Target $Path -Category $Category -Bytes $Bytes
+    Add-CleanupRecord -Path $Path -Category $Category -Bytes $Bytes -Reason $Reason -Detail $Detail
+    $script:TaskSkipped++
+}
+
+# Contents-mode target: clear a cache directory's children, keep the directory.
+# Existence, exclusion, C:-only and busy-process gates are enforced by the shared
+# helpers; this wrapper only adds the explicit Not Found accounting.
+function Clear-AggressiveContents {
+    [CmdletBinding()]
+    param([AllowEmptyString()][string]$Path, [Parameter(Mandatory)][string]$Category)
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        Register-TargetStatus -Path '<unresolved>' -Category $Category -Reason 'not found' -Detail 'Application root did not resolve'
+        return 0
+    }
+    $issue = [Bakunawa.Scanner]::PathIssue($Path)
+    if ($issue) {
+        Register-TargetStatus -Path $Path -Category $Category -Reason 'protected' -Detail $issue
+        return 0
+    }
+    if (-not (Test-Path -LiteralPath $Path -PathType Container)) {
+        Register-TargetStatus -Path $Path -Category $Category -Reason 'not found' -Detail 'Target directory does not exist at its resolved location'
+        return 0
+    }
+    if (Measure-AndClear -Path $Path -Category $Category) { return 1 }
+    return 0
+}
+
+# Entry-mode target: remove the named entry itself (not its parent). Used for
+# single-purpose directories whose whole content is disposable (old shader
+# caches, uv archive environments, aged log-date directories).
+function Remove-AggressiveEntry {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Category)
+    $issue = [Bakunawa.Scanner]::PathIssue($Path)
+    if ($issue) {
+        Register-TargetStatus -Path $Path -Category $Category -Reason 'protected' -Detail $issue
+        return 0
+    }
+    if (-not (Test-Path -LiteralPath $Path -PathType Container)) {
+        Register-TargetStatus -Path $Path -Category $Category -Reason 'not found' -Detail 'Target directory does not exist at its resolved location'
+        return 0
+    }
+    foreach ($busy in @($script:BusyCachePaths)) {
+        if ([Bakunawa.Scanner]::Within($Path, $busy) -or [Bakunawa.Scanner]::Within($busy, $Path)) {
+            Register-TargetStatus -Path $Path -Category $Category -Reason 'in use' -Detail 'Owning application is running'
+            return 0
+        }
+    }
+    if (Test-IsExcludedPath $Path) {
+        Register-TargetStatus -Path $Path -Category $Category -Reason 'protected' -Detail 'Protected folder or exclusion'
+        return 0
+    }
+    try {
+        $size = Remove-ItemSafely -Path $Path -Reason $Category -Preview:$script:IsPreview
+        $script:BytesFreed += $size
+        $script:TaskBytes += $size
+        $script:TaskCleared++
+        if (-not $script:CategorySizes) { $script:CategorySizes = @{} }
+        if (-not $script:CategorySizes.ContainsKey($Category)) { $script:CategorySizes[$Category] = [long]0 }
+        $script:CategorySizes[$Category] += [long]$size
+        Write-CommandLog $(if ($script:IsPreview) { 'PREVIEW' } else { 'PROCESSED' }) "$Path ($(Format-FileSize $size))"
+        return 1
+    } catch {
+        Register-CleanupError -Path $Path -Category $Category -Message $_.Exception.Message
+        return 0
+    }
+}
+
+# Enumerate a directory's direct children that match one of the wildcard names,
+# as literal paths. Read-only; returns an empty array when the parent is absent.
+function Get-MatchingChildDirectories {
+    [CmdletBinding()]
+    param([AllowEmptyString()][string]$Parent, [Parameter(Mandatory)][string[]]$Patterns)
+    if ([string]::IsNullOrWhiteSpace($Parent) -or -not (Test-Path -LiteralPath $Parent -PathType Container)) { return @() }
+    $issue = [Bakunawa.Scanner]::PathIssue($Parent)
+    if ($issue) { return @() }
+    $result = [System.Collections.Generic.List[string]]::new()
+    foreach ($child in @(Get-ChildItem -LiteralPath $Parent -Directory -Force -ErrorAction SilentlyContinue)) {
+        if ($child.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+        foreach ($pattern in $Patterns) {
+            if ($child.Name -like $pattern) { $result.Add($child.FullName); break }
+        }
+    }
+    return @($result)
+}
+
+# Live uv archive detection. Returns the set of archive directories a running
+# process is executing from. Uses each process's executable path (no WMI spawn);
+# returns Status='failed' when processes are visible but a path cannot be read,
+# so a caller can defer instead of assuming stale.
+function Get-UvLiveArchivePaths {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$ArchiveRoot, [object[]]$Processes)
+    $live = New-TrackedSet
+    if ($null -eq $Processes) {
+        try { $Processes = @(Get-Process -ErrorAction Stop) }
+        catch { return [pscustomobject]@{ Live = $live; Status = 'failed'; Detail = "Process enumeration failed: $($_.Exception.Message)" } }
+    }
+    $exes = [System.Collections.Generic.List[string]]::new()
+    $uvLike = 0
+    foreach ($proc in $Processes) {
+        $uvish = $false
+        try { $uvish = $proc.ProcessName -like 'uv*' } catch { }
+        if ($uvish) { $uvLike++ }
+        $exe = $null
+        try { $exe = $proc.Path } catch { $exe = $null }
+        if (-not $exe) { continue }
+        $exes.Add($exe)
+        # The archive directory is the segment directly under the archive root.
+        if ([Bakunawa.Scanner]::Within($exe, $ArchiveRoot)) {
+            $rel = $exe.Substring($ArchiveRoot.Length).TrimStart('\')
+            $segment = $rel.Split('\')[0]
+            if ($segment) { [void]$live.Add((Join-Path $ArchiveRoot $segment).TrimEnd('\')) }
+        }
+    }
+    # uv/pip installs cache entries into a `Scripts\` dir but executes them from the
+    # install environment, and a uv-managed tool's interpreter lives in its archive.
+    # A running uv process with no readable executable path inside the uv cache proves
+    # neither idleness nor a specific occupant, so the whole tree is deferred. Only
+    # uv processes can matter: unrelated unreadable system paths (common non-elevated)
+    # must not block cleanup, since uv-managed envs are kept structurally anyway.
+    if ($uvLike -gt 0) {
+        $cacheRoot = Split-Path $ArchiveRoot -Parent
+        $known = @($exes | Where-Object { [Bakunawa.Scanner]::Within($_, $cacheRoot) }).Count -gt 0
+        if (-not $known) {
+            return [pscustomobject]@{ Live = $live; Status = 'failed'; Detail = "$uvLike running uv process(es); none reports an executable inside the uv cache, so archive use cannot be ruled out" }
+        }
+    }
+    return [pscustomobject]@{ Live = $live; Status = 'ok'; Detail = $null }
+}
+
+# Dedicated uv archive cleanup. Enumerates archive-* containers, then each direct
+# child (a per-run environment). Removes children no running process is executing
+# from; defers any child whose live status cannot be established. Never uses age
+# as proof and never calls `uv cache prune` (it refuses while the cache is in use).
+function Clear-UvCacheArchives {
+    [CmdletBinding()]
+    param([AllowEmptyString()][string]$Root, [object[]]$Processes, [string]$Category = 'uv Cache Archives')
+    if ([string]::IsNullOrWhiteSpace($Root)) {
+        $Root = Resolve-TargetRoot -Segments @('LOCALAPPDATA', 'uv', 'cache')
+    }
+    if (-not $Root) {
+        Register-TargetStatus -Path '<uv cache root>' -Category $Category -Reason 'not found' -Detail 'uv cache root did not resolve from LOCALAPPDATA'
+        return 0
+    }
+    $issue = [Bakunawa.Scanner]::PathIssue($Root)
+    if ($issue) {
+        Register-TargetStatus -Path $Root -Category $Category -Reason 'protected' -Detail $issue
+        return 0
+    }
+    if (-not (Test-Path -LiteralPath $Root -PathType Container)) {
+        Register-TargetStatus -Path $Root -Category $Category -Reason 'not found' -Detail 'uv cache root does not exist at its resolved location'
+        return 0
+    }
+    $archiveContainers = @(Get-MatchingChildDirectories -Parent $Root -Patterns @('archive-*'))
+    if ($archiveContainers.Count -eq 0) {
+        Register-TargetStatus -Path $Root -Category $Category -Reason 'not found' -Detail 'No archive-* directories under the uv cache root'
+        return 0
+    }
+    $cleared = 0
+    foreach ($container in $archiveContainers) {
+        $live = Get-UvLiveArchivePaths -ArchiveRoot $container -Processes $Processes
+        $children = @()
+        try { $children = @(Get-ChildItem -LiteralPath $container -Directory -Force -ErrorAction Stop) }
+        catch {
+            Register-TargetStatus -Path $container -Category $Category -Reason 'deferred' -Detail "Cannot enumerate archive container: $($_.Exception.Message)"
+            continue
+        }
+        if ($children.Count -eq 0) {
+            Register-TargetStatus -Path $container -Category $Category -Reason 'not found' -Detail 'Archive container holds no per-run environments'
+            continue
+        }
+        foreach ($child in $children) {
+            $full = $child.FullName
+            if ($child.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                Register-TargetStatus -Path $full -Category $Category -Reason 'deferred' -Detail 'Archive entry is a reparse point; not followed'
+                continue
+            }
+            if ($live.Status -ne 'ok') {
+                Register-TargetStatus -Path $full -Category $Category -Reason 'deferred' -Detail "Active-use status could not be established: $($live.Detail)"
+                continue
+            }
+            if ($live.Live.Contains($full.TrimEnd('\'))) {
+                $bytes = $null
+                try { $bytes = [long]([Bakunawa.Scanner]::Inspect($full, [string[]]@(Get-CoreExcludedPaths))).Bytes } catch { }
+                Register-TargetStatus -Path $full -Category $Category -Reason 'in use' -Detail 'Archive is executing in a running process (workspace-mcp/uv); re-evaluated next run' -Bytes $bytes
+                continue
+            }
+            # A uv-managed archive (uv/pip layout: a Scripts dir with executables)
+            # runs its interpreter out of its own tree, so its processes never show
+            # an executable path inside archive-*. Its occupant cannot be proven
+            # idle, so it is In Use by construction, never deleted on a live check.
+            $scripts = Join-Path $full 'Scripts'
+            $isManaged = $false
+            if (Test-Path -LiteralPath $scripts -PathType Container) {
+                $isManaged = @(Get-ChildItem -LiteralPath $scripts -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in @('.exe', '.cmd', '.bat') }).Count -gt 0
+            }
+            if ($isManaged) {
+                $bytes = $null
+                try { $bytes = [long]([Bakunawa.Scanner]::Inspect($full, [string[]]@(Get-CoreExcludedPaths))).Bytes } catch { }
+                Register-TargetStatus -Path $full -Category $Category -Reason 'in use' -Detail 'uv-managed archive: its interpreter runs from this tree, so it cannot be proven idle; preserved (recoverable with `uv cache prune`)' -Bytes $bytes
+                continue
+            }
+            $cleared += Remove-AggressiveEntry -Path $full -Category $Category
+        }
+    }
+    return $cleared
+}
+
+# OmniRoute call_logs cleanup. Date-named subdirectories are the targets: aged
+# date directories are removed, the newest log file anywhere in the tree is always
+# retained, and nothing younger than the age gate is touched. Each date directory
+# is reported individually.
+function Clear-OmnirouteCallLogs {
+    [CmdletBinding()]
+    param([AllowEmptyString()][string]$Root, [int]$MinAgeDays = 1, [string]$Category = 'OmniRoute Call Logs')
+    if ([string]::IsNullOrWhiteSpace($Root)) {
+        $Root = Resolve-TargetRoot -Segments @('USERPROFILE', '.omniroute', 'call_logs')
+    }
+    if (-not $Root) {
+        Register-TargetStatus -Path '<.omniroute\call_logs>' -Category $Category -Reason 'not found' -Detail 'OmniRoute call_logs root did not resolve from USERPROFILE'
+        return 0
+    }
+    $issue = [Bakunawa.Scanner]::PathIssue($Root)
+    if ($issue) {
+        Register-TargetStatus -Path $Root -Category $Category -Reason 'protected' -Detail $issue
+        return 0
+    }
+    if (-not (Test-Path -LiteralPath $Root -PathType Container)) {
+        Register-TargetStatus -Path $Root -Category $Category -Reason 'not found' -Detail 'call_logs directory does not exist at its resolved location'
+        return 0
+    }
+    $dateDirs = @(Get-ChildItem -LiteralPath $Root -Directory -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match '^\d{4}-\d{2}-\d{2}$' -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) })
+    if ($dateDirs.Count -eq 0) {
+        Register-TargetStatus -Path $Root -Category $Category -Reason 'not found' -Detail 'No date-named log directories under call_logs'
+        return 0
+    }
+    $cutoff = (Get-Date).AddDays(-$MinAgeDays)
+    # Locate the single newest log file across the whole tree; it is always kept.
+    # Compare every file to a running maximum independent of enumeration order.
+    $newestFile = $null
+    foreach ($d in $dateDirs) {
+        foreach ($f in @(Get-ChildItem -LiteralPath $d.FullName -File -Force -ErrorAction SilentlyContinue)) {
+            if (-not $newestFile -or $f.LastWriteTime -gt $newestFile.LastWriteTime) { $newestFile = $f }
+        }
+    }
+    $cleared = 0
+    foreach ($d in $dateDirs) {
+        $files = @()
+        try { $files = @(Get-ChildItem -LiteralPath $d.FullName -File -Force -ErrorAction Stop) }
+        catch {
+            Register-TargetStatus -Path $d.FullName -Category $Category -Reason 'deferred' -Detail "Cannot enumerate date directory: $($_.Exception.Message)"
+            continue
+        }
+        if ($files.Count -eq 0) {
+            # An empty date directory holds no logs: removing it is safe and idempotent.
+            $cleared += Remove-AggressiveEntry -Path $d.FullName -Category $Category
+            continue
+        }
+        $hasLive = @($files | Where-Object { $_.LastWriteTime -ge $cutoff }).Count -gt 0
+        $holdsNewest = $false
+        if ($newestFile) { $holdsNewest = @($files | Where-Object { $_.FullName -eq $newestFile.FullName }).Count -gt 0 }
+        if (-not $hasLive -and -not $holdsNewest) {
+            # Every file is aged out and this directory does not hold the newest log.
+            $cleared += Remove-AggressiveEntry -Path $d.FullName -Category $Category
+            continue
+        }
+        # Retained directory: delete only aged files, never the newest log file.
+        foreach ($f in $files) {
+            if ($f.LastWriteTime -ge $cutoff) { continue }
+            if ($newestFile -and $f.FullName -eq $newestFile.FullName) { continue }
+            try {
+                $size = Remove-ItemSafely -Path $f.FullName -Reason $Category -Preview:$script:IsPreview
+                $script:BytesFreed += $size; $script:TaskBytes += $size; $script:TaskCleared++
+                if (-not $script:CategorySizes) { $script:CategorySizes = @{} }
+                if (-not $script:CategorySizes.ContainsKey($Category)) { $script:CategorySizes[$Category] = [long]0 }
+                $script:CategorySizes[$Category] += [long]$size
+                $cleared++
+            } catch { Register-CleanupError -Path $f.FullName -Category $Category -Message $_.Exception.Message }
+        }
+        Register-TargetStatus -Path $d.FullName -Category $Category -Reason 'deferred' -Detail 'Retained: holds a live log or the newest log file; aged files above were removed individually'
+    }
+    return $cleared
+}
+
+# The single Aggressive Targets handler. Builds the explicit inventory, resolves
+# each application root, and reports every requested target. Errors are caught per
+# target so one failure cannot stop the rest.
+function Clear-AggressiveTargets {
+    [CmdletBinding()]
+    param()
+    $cat = 'Aggressive Targets'; $total = 0
+
+    # A. Hermes: three independent targets under the discovered Hermes data root.
+    $hermesRoot = Resolve-TargetRoot -Segments @('LOCALAPPDATA', 'hermes')
+    foreach ($sub in @('cache\pnpm', 'logs', '.curator_backups')) {
+        $p = if ($hermesRoot) { Join-Path $hermesRoot $sub } else { $null }
+        try { $total += Clear-AggressiveContents -Path $p -Category $cat } catch { Register-CleanupError -Path $p -Category $cat -Message $_.Exception.Message }
+    }
+
+    # B. Chromium Default profile: three cache roots plus every old_GrShaderCache_*
+    # directory, each handled as its own target.
+    $chromiumDefault = Resolve-TargetRoot -Segments @('LOCALAPPDATA', 'Google', 'Chrome', 'User Data', 'Default')
+    foreach ($sub in @('Cache', 'Code Cache', 'GPUCache')) {
+        $p = if ($chromiumDefault) { Join-Path $chromiumDefault $sub } else { $null }
+        try { $total += Clear-AggressiveContents -Path $p -Category $cat } catch { Register-CleanupError -Path $p -Category $cat -Message $_.Exception.Message }
+    }
+    $oldShaders = @(Get-MatchingChildDirectories -Parent $chromiumDefault -Patterns @('old_GrShaderCache_*'))
+    $shaderIssue = if ($chromiumDefault) { [Bakunawa.Scanner]::PathIssue($chromiumDefault) } else { $null }
+    if ($shaderIssue) {
+        Register-TargetStatus -Path $chromiumDefault -Category $cat -Reason 'protected' -Detail "Cannot enumerate Chromium Default profile: $shaderIssue"
+    } elseif ($oldShaders.Count -eq 0) {
+        $probe = if ($chromiumDefault) { Join-Path $chromiumDefault 'old_GrShaderCache_*' } else { '<Chrome Default>\old_GrShaderCache_*' }
+        Register-TargetStatus -Path $probe -Category $cat -Reason 'not found' -Detail 'No old_GrShaderCache_* directories under the Chromium Default profile'
+    } else {
+        foreach ($shader in $oldShaders) {
+            try { $total += Remove-AggressiveEntry -Path $shader -Category $cat } catch { Register-CleanupError -Path $shader -Category $cat -Message $_.Exception.Message }
+        }
+    }
+
+    # C. Brave Default profile: five targets. Snapshots/component_crx_cache live at
+    # the profile when present, else at the Brave User Data root; both are inside
+    # the Brave root and never another Chromium browser's tree.
+    $braveUserData = Resolve-TargetRoot -Segments @('LOCALAPPDATA', 'BraveSoftware', 'Brave-Browser', 'User Data')
+    $braveDefault = if ($braveUserData) { Join-Path $braveUserData 'Default' } else { $null }
+    foreach ($sub in @('Cache', 'Code Cache', 'GPUCache')) {
+        $p = if ($braveDefault) { Join-Path $braveDefault $sub } else { $null }
+        try { $total += Clear-AggressiveContents -Path $p -Category $cat } catch { Register-CleanupError -Path $p -Category $cat -Message $_.Exception.Message }
+    }
+    foreach ($sub in @('Snapshots', 'component_crx_cache')) {
+        $profilePath = if ($braveDefault) { Join-Path $braveDefault $sub } else { $null }
+        $rootPath = if ($braveUserData) { Join-Path $braveUserData $sub } else { $null }
+        $p = if ($profilePath -and (Test-Path -LiteralPath $profilePath -PathType Container)) { $profilePath } else { $rootPath }
+        try { $total += Clear-AggressiveContents -Path $p -Category $cat } catch { Register-CleanupError -Path $p -Category $cat -Message $_.Exception.Message }
+    }
+
+    # D. Microsoft Teams EBWebView: discover profile directories (never hardcode
+    # names) and clear Service Worker\CacheStorage and ScriptCache in each. The
+    # Service Worker directory and the profile itself are never removed. A
+    # profile is a direct subdirectory that matches a profile shape or actually
+    # holds a Service Worker tree, so EBWebView component folders (Crashpad,
+    # BrowserMetrics, ...) are not mistaken for profiles.
+    $teamsRoot = Resolve-TargetRoot -Segments @('LOCALAPPDATA', 'Microsoft', 'MSTeams', 'EBWebView')
+    $teamsProfiles = @()
+    if ($teamsRoot -and (Test-Path -LiteralPath $teamsRoot -PathType Container)) {
+        $teamsProfiles = @(Get-ChildItem -LiteralPath $teamsRoot -Directory -Force -ErrorAction SilentlyContinue |
+            Where-Object {
+                $isProfileName = ($_.Name -eq 'Default') -or ($_.Name -like 'Profile *') -or ($_.Name -like 'WV2Profile*') -or ($_.Name -eq 'Guest Profile')
+                $hasServiceWorker = Test-Path -LiteralPath (Join-Path $_.FullName 'Service Worker') -PathType Container
+                -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -and ($isProfileName -or $hasServiceWorker)
+            })
+    }
+    if ($teamsProfiles.Count -eq 0) {
+        $probe = if ($teamsRoot) { $teamsRoot } else { '<EBWebView root>' }
+        Register-TargetStatus -Path $probe -Category $cat -Reason 'not found' -Detail 'No EBWebView profile directories found'
+    } else {
+        foreach ($prof in $teamsProfiles) {
+            foreach ($sub in @('Service Worker\CacheStorage', 'Service Worker\ScriptCache')) {
+                $p = Join-Path $prof.FullName $sub
+                try { $total += Clear-AggressiveContents -Path $p -Category $cat } catch { Register-CleanupError -Path $p -Category $cat -Message $_.Exception.Message }
+            }
+        }
+    }
+
+    # E. uv cache archives: dedicated mechanism, never `uv cache prune`.
+    try { $total += Clear-UvCacheArchives } catch { Register-CleanupError -Path 'uv archive cache' -Category $cat -Message $_.Exception.Message }
+
+    # F. OmniRoute call logs: date directories, newest 1 log file retained.
+    try { $total += Clear-OmnirouteCallLogs } catch { Register-CleanupError -Path '.omniroute\call_logs' -Category $cat -Message $_.Exception.Message }
+
+    return $total
+}
+
+# Measurement mirror of Clear-AggressiveTargets for Get-CleanupPotential. Read-only:
+# sums the disposable bytes of every requested target without deleting anything.
+function Get-AggressiveTargetsPotential {
+    [CmdletBinding()]
+    param()
+    $bytes = 0L; $count = 0
+    $excl = [string[]]@(Get-CoreExcludedPaths)
+    $sizeOf = {
+        param($p)
+        if ($p -and (Test-Path -LiteralPath $p -PathType Container) -and [Bakunawa.Scanner]::IsAllowedPath($p)) {
+            try { return [long]([Bakunawa.Scanner]::Inspect($p, $excl)).Bytes } catch { return 0L }
+        }
+        return 0L
+    }
+    $hermesRoot = Resolve-TargetRoot -Segments @('LOCALAPPDATA', 'hermes')
+    foreach ($sub in @('cache\pnpm', 'logs', '.curator_backups')) {
+        if ($hermesRoot) { $b = & $sizeOf (Join-Path $hermesRoot $sub); if ($b -gt 0) { $bytes += $b; $count++ } }
+    }
+    $chromiumDefault = Resolve-TargetRoot -Segments @('LOCALAPPDATA', 'Google', 'Chrome', 'User Data', 'Default')
+    foreach ($sub in @('Cache', 'Code Cache', 'GPUCache')) {
+        if ($chromiumDefault) { $b = & $sizeOf (Join-Path $chromiumDefault $sub); if ($b -gt 0) { $bytes += $b; $count++ } }
+    }
+    foreach ($s in @(Get-MatchingChildDirectories -Parent $chromiumDefault -Patterns @('old_GrShaderCache_*'))) {
+        $b = & $sizeOf $s; if ($b -gt 0) { $bytes += $b; $count++ }
+    }
+    $braveUserData = Resolve-TargetRoot -Segments @('LOCALAPPDATA', 'BraveSoftware', 'Brave-Browser', 'User Data')
+    $braveDefault = if ($braveUserData) { Join-Path $braveUserData 'Default' } else { $null }
+    foreach ($sub in @('Cache', 'Code Cache', 'GPUCache')) {
+        if ($braveDefault) { $b = & $sizeOf (Join-Path $braveDefault $sub); if ($b -gt 0) { $bytes += $b; $count++ } }
+    }
+    foreach ($sub in @('Snapshots', 'component_crx_cache')) {
+        $profilePath = if ($braveDefault) { Join-Path $braveDefault $sub } else { $null }
+        $rootPath = if ($braveUserData) { Join-Path $braveUserData $sub } else { $null }
+        $p = if ($profilePath -and (Test-Path -LiteralPath $profilePath -PathType Container)) { $profilePath } else { $rootPath }
+        $b = & $sizeOf $p; if ($b -gt 0) { $bytes += $b; $count++ }
+    }
+    $teamsRoot = Resolve-TargetRoot -Segments @('LOCALAPPDATA', 'Microsoft', 'MSTeams', 'EBWebView')
+    if ($teamsRoot -and (Test-Path -LiteralPath $teamsRoot -PathType Container)) {
+        foreach ($prof in @(Get-ChildItem -LiteralPath $teamsRoot -Directory -Force -ErrorAction SilentlyContinue | Where-Object {
+            $isProfileName = ($_.Name -eq 'Default') -or ($_.Name -like 'Profile *') -or ($_.Name -like 'WV2Profile*') -or ($_.Name -eq 'Guest Profile')
+            $hasServiceWorker = Test-Path -LiteralPath (Join-Path $_.FullName 'Service Worker') -PathType Container
+            -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -and ($isProfileName -or $hasServiceWorker)
+        })) {
+            foreach ($sub in @('Service Worker\CacheStorage', 'Service Worker\ScriptCache')) {
+                $b = & $sizeOf (Join-Path $prof.FullName $sub); if ($b -gt 0) { $bytes += $b; $count++ }
+            }
+        }
+    }
+    # uv: measure only children not executing in a running process.
+    $uvRoot = Resolve-TargetRoot -Segments @('LOCALAPPDATA', 'uv', 'cache')
+    foreach ($container in @(Get-MatchingChildDirectories -Parent $uvRoot -Patterns @('archive-*'))) {
+        if ([Bakunawa.Scanner]::PathIssue($container)) { continue }
+        $live = Get-UvLiveArchivePaths -ArchiveRoot $container
+        foreach ($child in @(Get-ChildItem -LiteralPath $container -Directory -Force -ErrorAction SilentlyContinue)) {
+            if ($child.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+            if ($live.Status -ne 'ok') { continue }
+            if ($live.Live.Contains($child.FullName.TrimEnd('\'))) { continue }
+            # A uv-managed archive (uv/pip layout: a Scripts dir with executables)
+            # runs its interpreter out of its own tree and is never touched here.
+            $scripts = Join-Path $child.FullName 'Scripts'
+            $isManaged = $false
+            if (Test-Path -LiteralPath $scripts -PathType Container) {
+                $isManaged = @(Get-ChildItem -LiteralPath $scripts -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in @('.exe', '.cmd', '.bat') }).Count -gt 0
+            }
+            if ($isManaged) { continue }
+            $b = & $sizeOf $child.FullName; if ($b -gt 0) { $bytes += $b; $count++ }
+        }
+    }
+    # OmniRoute: measure with the same semantics as the deleter -- date-named
+    # directories only, the globally newest log file retained, aged files only,
+    # and empty date directories contribute no bytes.
+    $orRoot = Resolve-TargetRoot -Segments @('USERPROFILE', '.omniroute', 'call_logs')
+    if ($orRoot -and (Test-Path -LiteralPath $orRoot -PathType Container)) {
+        $cutoff = (Get-Date).AddDays(-1)
+        $orDateDirs = @(Get-ChildItem -LiteralPath $orRoot -Directory -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match '^\d{4}-\d{2}-\d{2}$' -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) })
+        $newestMirror = $null
+        foreach ($d in $orDateDirs) {
+            foreach ($f in @(Get-ChildItem -LiteralPath $d.FullName -File -Force -ErrorAction SilentlyContinue)) {
+                if (-not $newestMirror -or $f.LastWriteTime -gt $newestMirror.LastWriteTime) { $newestMirror = $f }
+            }
+        }
+        foreach ($d in $orDateDirs) {
+            $files = @(Get-ChildItem -LiteralPath $d.FullName -File -Force -ErrorAction SilentlyContinue)
+            if ($files.Count -eq 0) { continue }
+            $hasLive = @($files | Where-Object { $_.LastWriteTime -ge $cutoff }).Count -gt 0
+            $holdsNewest = $false
+            if ($newestMirror) { $holdsNewest = @($files | Where-Object { $_.FullName -eq $newestMirror.FullName }).Count -gt 0 }
+            if ($hasLive -and -not $holdsNewest) { continue }
+            # Measure exactly what the deleter frees: aged files (newest retained).
+            $sum = 0L
+            foreach ($f in $files) {
+                if ($f.LastWriteTime -ge $cutoff) { continue }
+                if ($newestMirror -and $f.FullName -eq $newestMirror.FullName) { continue }
+                $sum += [long]$f.Length
+            }
+            if ($sum -gt 0) { $bytes += $sum; $count++ }
+        }
+    }
+    return [pscustomobject]@{ Bytes = $bytes; Count = $count }
+}
+
 function Invoke-CleanupRun {
     [CmdletBinding()]
     param(
@@ -1738,6 +2253,11 @@ function Invoke-CleanupRun {
                  }
                  $null = Clear-DownloadsMaintenance
              }
+             'Aggressive Targets' {
+                 # Explicit, individually accounted Aggressive targets. Each target's
+                 # route catches its own errors so one failure cannot stop the rest.
+                 $null = Clear-AggressiveTargets
+             }
              'Cloud Sync' {
                  # OneDrive, Google Drive, Dropbox temp files
                  $applist = Get-AllAppDefinitions -Category 'Cloud Sync'
@@ -1811,35 +2331,7 @@ function Invoke-CleanupRun {
                      }
                  }
              }
-             'Scoop Cache' {
-                 $scoopCache = Join-EnvPath 'USERPROFILE' 'scoop\cache'
-                 if ($scoopCache) {
-                     Measure-AndClear $scoopCache -Category 'Package Managers' -EA SilentlyContinue | Out-Null
-                 }
-             }
-             'Rust Cargo Cache' {
-                 $cargoTarget = Join-EnvPath 'USERPROFILE' '.cargo\registry\cache'
-                 if ($cargoTarget) {
-                     Measure-AndClear $cargoTarget -Category 'Package Managers' -EA SilentlyContinue | Out-Null
-                 }
-             }
-             'Go Module Cache' {
-                 $goModCache = Join-EnvPath 'USERPROFILE' 'go\pkg\mod\cache'
-                 if ($goModCache) {
-                     Measure-AndClear $goModCache -Category 'Package Managers' -EA SilentlyContinue | Out-Null
-                 }
-             }
-             'Bun Cache' {
-                 $bunCache = @(
-                     (Join-EnvPath 'USERPROFILE' '.bun\install\cache'),
-                     (Join-EnvPath 'LOCALAPPDATA' 'bun\install\cache')
-                 )
-                 foreach ($bc in $bunCache) {
-                     if ($bc) {
-                         Measure-AndClear $bc -Category 'Package Managers' -EA SilentlyContinue | Out-Null
-                     }
-                 }
-             }
+              # Scoop, Rust, Go and Bun caches are cleaned by the Dev Caches app-def loop; their old redundant arms returned 'nothing found' because ProcessedCacheRoots correctly skipped already-cleared roots.
         }
 
         } catch {
@@ -1984,7 +2476,7 @@ function Invoke-CleanupRun {
         ScanReport = $script:LastScanReport
         DurationSec = [math]::Round($runStopwatch.Elapsed.TotalSeconds, 1)
     }
-    } finally { $script:Planning = $false; $script:ActiveCategory = $null; $script:CurrentOrphan = $null }
+    } finally { $script:Planning = $false; $script:ActiveCategory = $null; $script:CurrentOrphan = $null; $script:PendingActions = @(); $script:PendingServices = @() }
 }
 
 function Clear-DefinitionCaches {
@@ -2134,5 +2626,15 @@ Export-ModuleMember -Function @(
     'Clear-EventLogs',
     'Clear-FontCache',
     'Get-CleanupErrorLog',
+    'Resolve-TargetRoot',
+    'Register-TargetStatus',
+    'Clear-AggressiveContents',
+    'Remove-AggressiveEntry',
+    'Get-MatchingChildDirectories',
+    'Clear-AggressiveTargets',
+    'Clear-UvCacheArchives',
+    'Clear-OmnirouteCallLogs',
+    'Get-UvLiveArchivePaths',
+    'Get-AggressiveTargetsPotential',
     'Invoke-CleanupRun'
 )

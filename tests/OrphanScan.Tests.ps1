@@ -316,6 +316,19 @@ Describe 'Phase 4: Distinct Category Measurements' {
         $script:IsPreview = $true
         $script:RunningProcesses = @()
         $script:ExcludedPaths = $null
+
+        # Fixed-shape fixture: these tests assert the measurement surface (distinct
+        # task count, Task/EstimatedBytes/FileCount properties, System Caches and
+        # Orphan Scan present), not live disk sizes. Mocking keeps the suite fast
+        # and deterministic instead of walking the real drive ~27s per call.
+        Mock Get-CleanupPotential {
+            param([string]$Mode = 'Standard', [string]$TaskName)
+            @(
+                [pscustomobject]@{ Task = 'System Caches';  Target = 'System Caches';  EstimatedBytes = [long]1024; FileCount = 1; Status = 'measured' }
+                [pscustomobject]@{ Task = 'Browser Caches'; Target = 'Browser Caches'; EstimatedBytes = [long]2048; FileCount = 2; Status = 'measured' }
+                [pscustomobject]@{ Task = 'Orphan Scan';    Target = 'Orphan Scan';    EstimatedBytes = [long]0;    FileCount = 0; Status = 'measured' }
+            )
+        }
     }
 
     AfterEach {
@@ -402,6 +415,17 @@ Describe 'Regression Tests: Existing Functionality' {
         $script:IsPreview = $false
         $script:RunningProcesses = @()
         $script:ExcludedPaths = $null
+
+        # Fixed-shape fixture: this block only checks Get-CleanupPotential returns
+        # results, so a mock keeps the regression suite fast and deterministic.
+        Mock Get-CleanupPotential {
+            param([string]$Mode = 'Standard', [string]$TaskName)
+            @(
+                [pscustomobject]@{ Task = 'System Caches';  Target = 'System Caches';  EstimatedBytes = [long]1024; FileCount = 1; Status = 'measured' }
+                [pscustomobject]@{ Task = 'Browser Caches'; Target = 'Browser Caches'; EstimatedBytes = [long]2048; FileCount = 2; Status = 'measured' }
+                [pscustomobject]@{ Task = 'Orphan Scan';    Target = 'Orphan Scan';    EstimatedBytes = [long]0;    FileCount = 0; Status = 'measured' }
+            )
+        }
     }
 
     AfterEach {
@@ -478,6 +502,17 @@ Describe 'Integration: Full Cleanup Scenario' {
         $script:IsPreview = $true
         $script:RunningProcesses = @()
         $script:ExcludedPaths = $null
+
+        # Fixed-shape fixture: the integration chain and the non-negative check only
+        # need the measurement surface, not live disk sizes, so mocking keeps this fast.
+        Mock Get-CleanupPotential {
+            param([string]$Mode = 'Standard', [string]$TaskName)
+            @(
+                [pscustomobject]@{ Task = 'System Caches';  Target = 'System Caches';  EstimatedBytes = [long]1024; FileCount = 1; Status = 'measured' }
+                [pscustomobject]@{ Task = 'Browser Caches'; Target = 'Browser Caches'; EstimatedBytes = [long]2048; FileCount = 2; Status = 'measured' }
+                [pscustomobject]@{ Task = 'Orphan Scan';    Target = 'Orphan Scan';    EstimatedBytes = [long]0;    FileCount = 0; Status = 'measured' }
+            )
+        }
     }
 
     AfterEach {

@@ -114,6 +114,10 @@ Describe 'Interactive menu report lifecycle' {
             Mock Find-OrphanFolders { @() }
             Mock Get-OrphanScanReport { @{ Findings = @(); Coverage = @(); Issues = @(); DurationSec = 0 } }
             Mock Show-HealthDetail { Write-ReviewLine 'Fixture health summary' }
+            # The menu test must not start the real background measurement or rebuild real cleanup state; both would leak work past the test.
+            Mock Start-ReclaimableMeasure {}
+            Mock Update-ReclaimableTotal { $null }
+            Mock Initialize-CleanupState {}
             Show-Menu
             $logs = @(Get-ChildItem -LiteralPath (Join-Path $FixtureRoot 'menu-logs') -Filter *.txt)
             $logs.Count | Should -Be 5

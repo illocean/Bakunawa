@@ -6,6 +6,8 @@ if (-not ('Bakunawa.Scanner' -as [type])) {
 }
 # ── SCRIPT STATE ──
 $script:ExcludedPaths    = $null
+$script:ExcludedPathsResolvedAt = [DateTime]::MinValue
+$script:CoreSafetyInitializedAt = [DateTime]::MinValue
 $script:SkippedItems     = @()
 $script:RunningProcesses = $null
 $script:HealthCache      = $null
@@ -43,7 +45,7 @@ function Get-FreeSpaceInfo {
         }
     } catch {
         Write-Verbose "Get-FreeSpaceInfo error: $_"
-        return [PSCustomObject]@{MB=0;GB=0;TotalMB=0;TotalGB=0;UsedMB=0;UsedGB=0}
+        return [PSCustomObject]@{MB=0;GB=0;TotalMB=0;TotalGB=0;UsedMB=0;UsedGB=0;FreeBytes=[long]0;TotalBytes=[long]0}
     }
 }
 
@@ -60,7 +62,7 @@ function Get-DirectorySizeEstimate {
         return [PSCustomObject]@{ Path = $Path; Bytes = 0; FileCount = 0; IsEstimate = $false }
     }
     $resolved = [IO.Path]::GetFullPath($Path).TrimEnd('\')
-    $result = $null
+    $result = [PSCustomObject]@{ Path = $Path; Bytes = [long]0; Files = [long]0; Complete = $false }
     foreach ($entry in [Bakunawa.Scanner]::Walk($resolved + '\', [string[]]@(Get-CoreExcludedPaths))) {
         if ($entry.Path.TrimEnd('\') -eq $resolved) { $result = $entry }
     }
@@ -239,10 +241,23 @@ function Get-ExcludedPaths {
     return ,$set
 }
 
+# Re-resolve the protected known folders into the cached exclusion set. Known-folder
+# redirection can change after scanning (e.g. a folder is relocated), so this must run
+# at least once per initialization cycle and again at every deletion boundary.
+function Update-ProtectedKnownFolders {
+    foreach ($path in @(Get-ProtectedKnownFolders)) { [void]$script:ExcludedPaths.Add([IO.Path]::GetFullPath($path).TrimEnd('\')) }
+    $script:ExcludedPathsResolvedAt = [DateTime]::UtcNow
+}
+
 function Get-CoreExcludedPaths {
     if ($null -eq $script:ExcludedPaths) { $script:ExcludedPaths = Get-ExcludedPaths }
-    # Resolve again at mutation time: known-folder redirection can change after scanning.
-    foreach ($path in @(Get-ProtectedKnownFolders)) { [void]$script:ExcludedPaths.Add([IO.Path]::GetFullPath($path).TrimEnd('\')) }
+    # Resolve again once per initialization cycle rather than on every call: the hot
+    # loops (every Measure-AndClear, every Walk) would otherwise re-resolve the six
+    # known folders dozens of times per run. The deletion-boundary guards below force
+    # a fresh resolution so a folder reconfigured as protected mid-run is still honoured.
+    if ($script:ExcludedPathsResolvedAt -lt $script:CoreSafetyInitializedAt) {
+        Update-ProtectedKnownFolders
+    }
     foreach ($path in $script:ExcludedPaths) { $path }
 }
 
@@ -251,6 +266,9 @@ function Get-CoreSkippedItems { $script:SkippedItems }
 function Test-IsExcludedPath {
     [CmdletBinding()]
     param([string]$Path)
+    # Deletion boundary: re-resolve protected known folders so a mid-run reconfiguration
+    # (or a redirected folder) is honoured before anything is removed.
+    if ($script:ExcludedPaths) { Update-ProtectedKnownFolders }
     $r = Resolve-RealPath $Path
     if (-not $r) { return $false }
     foreach ($e in @(Get-CoreExcludedPaths)) {
@@ -267,6 +285,9 @@ function Test-IsExcludedPath {
 function Test-PathProtectedByExclusion {
     [CmdletBinding()]
     param([string]$Path)
+    # Deletion boundary: re-resolve protected known folders before the parent/child
+    # containment check, so a folder protected mid-run still blocks a sweep.
+    if ($script:ExcludedPaths) { Update-ProtectedKnownFolders }
     $r = Resolve-RealPath $Path
     if (-not $r) { return $false }
     foreach ($e in @(Get-CoreExcludedPaths)) {
@@ -405,6 +426,7 @@ function Initialize-CoreSafetyState {
     $custom = @($ExtraExcludePath)
     if ($Config -and $Config.exclusions) { $custom += @($Config.exclusions.userCustomExclusions) }
     $script:ExcludedPaths = Get-ExcludedPaths -ExtraExcludePath $custom
+    $script:CoreSafetyInitializedAt = [DateTime]::UtcNow
     $script:RunningProcesses = Get-RunningProcessNames
     $script:SkippedItems = @()
 
@@ -632,6 +654,7 @@ function Get-LocationOptions {
 
 function Get-AllAppDefinitions {
     [CmdletBinding()]
+    # Get-AppDefinitions (the older single-file variant) was removed as dead code; use Get-AllAppDefinitions -Category <name>.
     <#
     .SYNOPSIS
     Loads all application definitions from every app-definitions/*.json file
@@ -676,7 +699,7 @@ function Get-AllAppDefinitions {
                 }
 
                 foreach ($loc in $app.locations) {
-                    if (-not $loc.env -or $null -eq $loc.path) { continue }
+                    if (-not $loc.env -or [string]::IsNullOrWhiteSpace([string]$loc.path)) { continue }
 
                     # Get-EnvPath, not the raw environment call: it resolves the
                     # COMMONPROGRAMFILES86 alias to CommonProgramFiles(x86), whose
@@ -728,75 +751,4 @@ function Get-AllAppDefinitions {
     return @($flattened)
 }
 
-function Get-AppDefinitions {
-    [CmdletBinding()]
-    <#
-    .SYNOPSIS
-    Gets app definitions from a category-specific definition file
-    .PARAMETER Category
-    The category file basename to load (e.g., 'devtools-extended' loads
-    app-definitions\devtools-extended.json). If the value ends in .json
-    it is used as-is.
-    .OUTPUTS
-    Array of flattened app definition objects with Name, Path, Env, Process,
-    Category, and SourceFile properties.
-    #>
-    param([string]$Category)
-
-    if ([string]::IsNullOrWhiteSpace($Category)) {
-        Write-Verbose 'Get-AppDefinitions: no category specified'
-        return @()
-    }
-
-    $fileBase = $Category.TrimEnd('.json')
-    $appDefPath = Join-Path (Split-Path -Parent $PSScriptRoot) ("app-definitions\{0}.json" -f $fileBase)
-    if (-not (Test-Path -LiteralPath $appDefPath)) {
-        Write-Verbose "App definitions file not found at $appDefPath"
-        return @()
-    }
-
-    try {
-        $allApps = Get-Content -LiteralPath $appDefPath -Raw -Encoding UTF8 | ConvertFrom-Json
-        if (-not $allApps) { return @() }
-
-        $flattened = [System.Collections.Generic.List[object]]::new()
-        foreach ($app in $allApps) {
-            if (-not $app.name -or -not $app.locations) { continue }
-
-            $appCategory = if ($app.PSObject.Properties['category']) { [string]$app.category } else { '' }
-
-            foreach ($loc in $app.locations) {
-                if (-not $loc.env -or $null -eq $loc.path) { continue }
-
-                # Get-EnvPath, not the raw environment call: it resolves the
-                # COMMONPROGRAMFILES86 alias to CommonProgramFiles(x86), whose
-                # literal name cannot be indexed as a normal env variable.
-                $envValue = Get-EnvPath ([string]$loc.env)
-                if (-not $envValue) { continue }
-
-                $fullPath = Join-Path $envValue ([string]$loc.path)
-                $options = Get-LocationOptions -Location $loc
-                $flattened.Add([PSCustomObject]@{
-                    Name          = [string]$app.name
-                    Path          = $fullPath
-                    Env           = [string]$loc.env
-                    Process       = $app.process
-                    Category      = $appCategory
-                    SourceFile    = (Split-Path -Leaf $appDefPath)
-                    Mode          = $options.Mode
-                    EntryPatterns = $options.EntryPatterns
-                    EntryType     = $options.EntryType
-                    MinAgeDays    = $options.MinAgeDays
-                    KeepLatest    = $options.KeepLatest
-                    KeepTargetOf  = $options.KeepTargetOf
-                })
-            }
-        }
-        return @($flattened)
-    } catch {
-        Write-Verbose "Error loading app definitions: $($_.Exception.Message)"
-        return @()
-    }
-}
-
-Export-ModuleMember -Function Get-ProtectedKnownFolders, Get-CoreSkippedItems, Get-CoreExcludedPaths, Get-FreeSpaceInfo, Get-DirectorySize, Get-DirectorySizeEstimate, Format-FileSize, New-TrackedSet, Resolve-FullPath, Resolve-RealPath, Get-EnvPath, Join-EnvPath, Test-IsAdministrator, Restart-Elevated, Get-ExcludedPaths, Test-IsExcludedPath, Test-PathProtectedByExclusion, Get-DisposableDirectoryNames, Get-InstalledApplicationNames, Get-RunningProcessNames, Test-AnyProcessRunning, Register-SkippedItem, Get-HealthScore, Get-AllAppDefinitions, Get-AppDefinitions, Get-SystemLocations, Get-ConsoleWidth, Get-DisplayText, Get-PathLabel, Format-CompactList, Initialize-CoreSafetyState
+Export-ModuleMember -Function Get-ProtectedKnownFolders, Get-CoreSkippedItems, Get-CoreExcludedPaths, Get-FreeSpaceInfo, Get-DirectorySize, Get-DirectorySizeEstimate, Format-FileSize, New-TrackedSet, Resolve-FullPath, Resolve-RealPath, Get-EnvPath, Join-EnvPath, Test-IsAdministrator, Restart-Elevated, Get-ExcludedPaths, Test-IsExcludedPath, Test-PathProtectedByExclusion, Get-DisposableDirectoryNames, Get-InstalledApplicationNames, Get-RunningProcessNames, Test-AnyProcessRunning, Register-SkippedItem, Get-HealthScore, Get-AllAppDefinitions, Get-SystemLocations, Get-ConsoleWidth, Get-DisplayText, Get-PathLabel, Format-CompactList, Initialize-CoreSafetyState

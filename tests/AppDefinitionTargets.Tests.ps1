@@ -115,13 +115,12 @@ Describe 'Objective targets are wired into the app definitions' {
         @($pp[0].Process) | Should -Contain 'node'
     }
 
-    It 'adds the temporary test artifact as its own exact path' {
+    It 'does not ship test-residue definitions' {
+        # jtest2-temps was a dev/test artifact accidentally committed to the
+        # production cleanup list; the definition was removed, so the assertion
+        # is now that it stays gone.
         $def = @(Get-AllAppDefinitions | Where-Object { $_.Name -eq 'jtest2-temps' })
-        $def | Should -Not -BeNullOrEmpty
-        # The definition exists so the path cleans if it appears; it is Test-Path-gated,
-        # so a missing directory is a no-op and is never created.
-        $def[0].Env | Should -Be 'TEMP'
-        $def[0].Path | Should -Match 'jtest2$'
+        $def | Should -BeNullOrEmpty -Because 'jtest2-temps is test residue, not a real cleanup target'
     }
 
     It 'treats bun scratch files as entries in code, not as a JSON clear target' {

@@ -105,30 +105,9 @@ function Get-DefaultConfig {
             parallelEnabled = $false
         }
         exclusions = @{
-            hardExcluded = @(
-                "USERPROFILE:Desktop",
-                "USERPROFILE:Documents",
-                "USERPROFILE:Downloads",
-                "USERPROFILE:Pictures",
-                "USERPROFILE:Videos",
-                "USERPROFILE:Music",
-                "ONEDRIVE:Desktop",
-                "ONEDRIVE:Documents",
-                "ONEDRIVE:Downloads",
-                "ONEDRIVE:Pictures",
-                "ONEDRIVE:Videos",
-                "ONEDRIVE:Music",
-                "ONEDRIVE_COMMERCIAL:Desktop",
-                "ONEDRIVE_COMMERCIAL:Documents",
-                "ONEDRIVE_COMMERCIAL:Downloads",
-                "ONEDRIVE_COMMERCIAL:Pictures",
-                "ONEDRIVE_COMMERCIAL:Videos",
-                "ONEDRIVE_COMMERCIAL:Music",
-                "LOCALAPPDATA:Packages"
-            )
+            # hardExcluded, allowSymlinkBypass and resolveJunctions were removed: they were
+            # defined and validated but no code read them. Exclusions live in the Core module.
             userCustomExclusions = @()
-            allowSymlinkBypass = $false
-            resolveJunctions = $true
         }
         taskCategories = @{
             "System Caches" = @{ enabled = $true; riskTier = "Safe"; description = "System temporary files and Windows cache" }
@@ -152,6 +131,7 @@ function Get-DefaultConfig {
             "DISM" = @{ enabled = $false; riskTier = "Moderate"; description = "Windows component store cleanup via DISM (Aggressive mode only; slow)" }
             "Event Logs + Font Cache" = @{ enabled = $true; riskTier = "Moderate"; description = "Clear font cache; Windows event logs are retained (Aggressive mode only)" }
             "Package Maintenance" = @{ enabled = $false; riskTier = "Moderate"; description = "Scoop old-version cleanup (scoop cleanup) plus old Downloads installers and stale portable app updaters (Aggressive mode only)" }
+            "Aggressive Targets" = @{ enabled = $true; riskTier = "Moderate"; description = "Hermes, Chromium/Brave Default profile caches, Teams EBWebView service-worker caches, stale uv archive environments, and aged OmniRoute call logs (Aggressive mode only)" }
             "GPU/Shell Caches" = @{ enabled = $true; riskTier = "Safe"; description = "GPU driver and shell extension caches" }
             "Recycle Bin" = @{ enabled = $false; riskTier = "Confirm"; description = "Empty recycle bin (requires confirmation)" }
             "Log Files" = @{ enabled = $false; riskTier = "Moderate"; description = "System and application log files" }
@@ -210,9 +190,6 @@ function Test-ConfigSchema {
     
     # Validate exclusions structure
     if ($Config.exclusions) {
-        if ($Config.exclusions.hardExcluded -and -not ($Config.exclusions.hardExcluded -is [array])) {
-            $errors += "hardExcluded must be an array"
-        }
         if ($Config.exclusions.userCustomExclusions -and -not ($Config.exclusions.userCustomExclusions -is [array])) {
             $errors += "userCustomExclusions must be an array"
         }
@@ -269,8 +246,8 @@ function Get-UserConfig {
         $ConfigPath = $script:ConfigPath
     }
     
-    # Return cached config if available (cache is set by every successful load/save;
-    # -UseDefault bypasses both cache and file so callers always get pristine defaults)
+    # NOTE: returns the same instance; callers may mutate it. Test code depends on this
+    # (Reporting.Tests.ps1 seeds disabled tasks via the cached object). Do not clone here.
     if ($script:CurrentConfig -and -not $UseDefault) {
         return $script:CurrentConfig
     }
@@ -301,16 +278,18 @@ function Get-UserConfig {
         # PS 5.1: ConvertFrom-Json has no -AsHashtable; convert PSCustomObject graph manually
         $config = ConvertTo-HashtableFromObject -InputObject ($json | ConvertFrom-Json)
         
-        # Validate schema
-        $validation = Test-ConfigSchema $config
+        # Merge with defaults first (user config overrides defaults), then validate the
+        # merged result: a partial user override that is missing keys must not be thrown
+        # out — the defaults fill the gaps and the merged object is what runs.
+        $merged = Merge-ConfigWithDefaults $config $script:DefaultConfig
+        $validation = Test-ConfigSchema $merged
         if (-not $validation.IsValid) {
-            Write-Warning "Config file validation failed:`n$($validation.Errors -join "`n")`nUsing defaults."
+            # Should not happen: defaults are schema-complete. If it does, fall back to defaults.
+            Write-Warning "Config file validation failed after merge:`n$($validation.Errors -join "`n")`nUsing defaults."
             $script:CurrentConfig = $script:DefaultConfig
             return $script:CurrentConfig
         }
         
-        # Merge with defaults (user config overrides defaults)
-        $merged = Merge-ConfigWithDefaults $config $script:DefaultConfig
         $script:CurrentConfig = $merged
         return $merged
         
@@ -319,6 +298,21 @@ function Get-UserConfig {
         $script:CurrentConfig = $script:DefaultConfig
         return $script:CurrentConfig
     }
+}
+
+# Recursively merge hashtables; arrays are replaced wholesale (intentional: exclusion
+# lists and task maps must match exactly what the user configured).
+function Merge-Hashtables {
+    param([hashtable]$Base, [hashtable]$Override)
+    foreach ($key in $Override.Keys) {
+        if ($Base[$key] -is [hashtable] -and $Override[$key] -is [hashtable]) {
+            if (-not $Base.ContainsKey($key)) { $Base[$key] = @{} }
+            Merge-Hashtables -Base $Base[$key] -Override $Override[$key]
+        } else {
+            $Base[$key] = $Override[$key]
+        }
+    }
+    return $Base
 }
 
 function Merge-ConfigWithDefaults {
@@ -342,19 +336,10 @@ function Merge-ConfigWithDefaults {
         }
     }
     
-    # Override with user config
-    # NOTE: arrays are replaced wholesale by the user value (no union) — intentional:
-    # exclusion lists and task maps must match exactly what the user configured.
-    foreach ($key in $UserConfig.Keys) {
-        if ($UserConfig[$key] -is [hashtable] -and $merged[$key] -is [hashtable]) {
-            # Recursively merge hashtables
-            foreach ($subKey in $UserConfig[$key].Keys) {
-                $merged[$key][$subKey] = $UserConfig[$key][$subKey]
-            }
-        } else {
-            $merged[$key] = $UserConfig[$key]
-        }
-    }
+    # Override with user config, recursing into nested hashtables so a partial
+    # user override (e.g. exclusions: @{ userCustomExclusions = @(...) }) keeps the
+    # default sibling keys instead of replacing the whole hashtable.
+    $null = Merge-Hashtables -Base $merged -Override $UserConfig
     
     return $merged
 }

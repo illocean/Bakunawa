@@ -30,12 +30,6 @@ Import-Module (Join-Path $moduleDir 'Bakunawa.UI.psm1') -Force -Scope Global -Er
 # The bootstrap module owns the session: mode resolution, session setup, dispatch.
 Import-Module (Join-Path $moduleDir 'Bakunawa.Bootstrap.psm1') -Force -Scope Global -ErrorAction Stop -WarningAction SilentlyContinue
 
-function Test-IsAdministrator {
-    $identity  = [Security.Principal.WindowsIdentity]::GetCurrent()
-    $principal = New-Object Security.Principal.WindowsPrincipal($identity)
-    $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-}
-
 function Test-LegacyConsole {
     # The host process that owns our console is the PARENT of this PowerShell
     # process, not this process itself (we are always powershell.exe/pwsh.exe).
@@ -73,7 +67,8 @@ function Restart-ModernTerminal {
     # ForceAdmin breaks the relaunch loop: the child is already elevated by -Verb RunAs,
     # so it must not try to detect the console or elevate again.
     $forward = @{ Mode = $SelectedMode; ForceAdmin = $true }
-    foreach ($name in @('NoAnimations','VerboseScan','NoPause')) {
+    # Forward SkipBootstrap so the elevated child does not re-run bootstrap.
+    foreach ($name in @('NoAnimations','VerboseScan','NoPause','SkipBootstrap')) {
         if (Get-Variable -Name $name -ValueOnly) { $forward[$name] = $true }
     }
     foreach ($name in @('ExtraExcludePath','LogFile','ScanRoot','ReportPath','Profile')) {
@@ -111,6 +106,11 @@ function Restart-ModernTerminal {
     return $false
 }
 
+# Test-IsAdministrator comes from Bakunawa.Core (imported above); the launcher's
+# local copy was removed as dead code. Restart-Elevated stays local on purpose:
+# unlike the Core fallback, this one routes through Restart-ModernTerminal (wt.exe)
+# and serializes the full argument set, so deleting it would silently downgrade
+# elevation and drop forwarded switches.
 function Restart-Elevated {
     param([string]$SelectedMode)
     # Elevate into Windows Terminal when it is installed; the bare
@@ -124,7 +124,8 @@ function Restart-Elevated {
     $entry = if ($PSCommandPath) { $PSCommandPath } else { Join-Path $PSScriptRoot 'Bakunawa.ps1' }
     # Serialize arguments as data so arrays, spaces, apostrophes and dollar signs survive elevation.
     $forward = @{ Mode = $SelectedMode }
-    foreach ($name in @('ForceAdmin','NoAnimations','VerboseScan','NoPause')) {
+    # Forward SkipBootstrap so the elevated child does not re-run bootstrap.
+    foreach ($name in @('ForceAdmin','NoAnimations','VerboseScan','NoPause','SkipBootstrap')) {
         if (Get-Variable -Name $name -ValueOnly) { $forward[$name] = $true }
     }
     foreach ($name in @('ExtraExcludePath','LogFile','ScanRoot','ReportPath','Profile')) {

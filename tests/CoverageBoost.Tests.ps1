@@ -174,6 +174,12 @@ Describe 'Clear-ChromiumCaches (Phase 2 fix: iterate profile subdirs)' {
 
 Describe 'Get-CleanupPotential (Phase 2 fix: add 5 missing switch arms)' {
 
+    # NOTE: this Describe and the Phase 3 wildcard Describe below keep
+    # Get-CleanupPotential live on purpose. They assert the real measurement
+    # surface (which switch arms exist, and that {profile} tokens expand and
+    # report measured bytes). A fixed-shape mock would make every assertion here
+    # vacuous, so do not mock Get-CleanupPotential in this file.
+
     It 'returns non-empty results for tasks the loop iterates' {
         $potential = Get-CleanupPotential -Mode Standard
         $potential | Should -Not -BeNullOrEmpty
@@ -187,6 +193,9 @@ Describe 'Get-CleanupPotential (Phase 2 fix: add 5 missing switch arms)' {
     }
 
     It 'Cloud Sync arm reports zero count when no cloud apps are installed (this machine has none)' {
+        # Stays live on purpose: this asserts the real Cloud Sync measurement arm
+        # returns one row with a non-negative estimate when no cloud apps exist.
+        # A fixed fixture would make the assertion vacuous, so do not mock here.
         $potential = @(Get-CleanupPotential -Mode Standard | Where-Object Task -eq 'Cloud Sync')
         $potential.Count | Should -Be 1
         $potential[0].EstimatedBytes | Should -BeGreaterOrEqual 0
