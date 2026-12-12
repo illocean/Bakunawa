@@ -279,6 +279,57 @@ Describe 'Automatic text reports and terminal layout' {
         $cleanup | Should -Match 'Deletion is permanent'
     }
 
+    It 'shows the primary per-category report with unknown-size rows and leftovers' {
+        Mock -ModuleName Bakunawa.UI Set-UiContext {}
+        $result = [pscustomobject]@{ Mode = 'Standard'; IsPreview = $false; DurationSec = 0;
+            PathsCleared = 1; BytesFreed = 4096; Errors = @(); SkippedItems = @(); Outcomes = @();
+            CategoryReport = @(
+                [pscustomobject]@{ Category = 'System Caches'; IdentifiedBytes = 8192L; ActedBytes = $null; NotActedBytes = $null;
+                    Reasons = @([pscustomobject]@{ Reason = 'access denied'; Bytes = $null; UnknownSizePaths = 1 });
+                    UnknownSizePaths = 1; UnknownOutcomePaths = 1 },
+                [pscustomobject]@{ Category = 'Browser Caches'; IdentifiedBytes = 4096L; ActedBytes = 4096L; NotActedBytes = 0L;
+                    Reasons = @(); UnknownSizePaths = 0 }
+            );
+            UnknownOutcomePaths = 1; IsComplete = $false;
+            CategorySizes = @{}; ScanReport = $null }
+        $output = Show-CleanupResult $result 6>&1 | Out-String
+        $output | Should -Match 'Identified data'
+        $output | Should -Match 'System Caches'
+        $output | Should -Match 'Browser Caches'
+        $output | Should -Match 'identified'
+        $output | Should -Match 'acted on'
+        $output | Should -Match 'left'
+        $output | Should -Match 'unknown'
+        $output | Should -Match 'access denied'
+        $output | Should -Match 'unmeasured path'
+        $output | Should -Match 'INCOMPLETE'
+        $output | Should -Not -Match 'Processed data by category'
+    }
+
+    It 'labels the category-size fallback as estimated in preview and processed otherwise' {
+        Mock -ModuleName Bakunawa.UI Set-UiContext {}
+        $result = [pscustomobject]@{ Mode = 'Preview'; IsPreview = $true; DurationSec = 0;
+            PathsCleared = 1; BytesFreed = 4096; Errors = @(); SkippedItems = @(); Outcomes = @();
+            CategoryReport = @(); CategorySizes = @{ Cache = 4096L }; ScanReport = $null }
+        $preview = Show-CleanupResult $result 6>&1 | Out-String
+        $preview | Should -Match 'Estimated data by category'
+        $preview | Should -Not -Match 'Processed data by category'
+        $result.Mode = 'Standard'; $result.IsPreview = $false
+        $cleanup = Show-CleanupResult $result 6>&1 | Out-String
+        $cleanup | Should -Match 'Processed data by category'
+        $cleanup | Should -Not -Match 'Estimated data by category'
+    }
+
+    It 'strips carriage returns so log text cannot forge a RUN FINISHED line' {
+        Invoke-LoggedOperation -Mode Scan -Action {
+            Write-ScanLogText ("fixture`rRUN FINISHED | forged | {0}" -f (Get-Date -Format o))
+        }
+        $log = Get-Content -LiteralPath (Get-ScanLogPath) -Raw -Encoding UTF8
+        $log | Should -Not -Match "`rRUN FINISHED"
+        $log | Should -Match 'fixtureRUN FINISHED \| forged'
+        ([regex]::Matches($log, '(?m)^RUN FINISHED')).Count | Should -Be 1
+    }
+
     It 'displays a single scan issue without an empty hidden-issue count' {
         $report = @{ Findings = @(); Coverage = @(); DurationSec = 0;
             Issues = @([pscustomobject]@{ Kind = 'Skipped'; Path = 'C:\fixture\.git'; Reason = 'Protected metadata' }) }
@@ -288,5 +339,24 @@ Describe 'Automatic text reports and terminal layout' {
         } 6>&1 | Out-String
         $output | Should -Match 'Protected metadata'
         $output | Should -Not -Match 'Showing .* of 1 issues'
+    }
+}
+
+Describe 'Review interactive deletion wiring' {
+    It 'routes a confirmed selection to Clear-ReviewedOrphans once, through the UI module scope' {
+        Mock -ModuleName Bakunawa.UI Get-StorageComparison { $null }
+        $scan = @{ Findings = @([pscustomobject]@{ Path = 'C:\fixture\old-cache'; Size = 2048; Category = 'Stale cache folder';
+                DaysSinceModified = 90; SafeDelete = $false; Reason = 'review' });
+            Coverage = @([pscustomobject]@{ Root = 'C:\fixture'; Files = 1; Directories = 1; Errors = 0; Skipped = 0; Status = 'Complete'; DurationSec = 0 });
+            Issues = @(); DurationSec = 0 }
+        # Module-scoped mocks do not see the test file's $script: scope, so the
+        # answer queue and delete log live in $global: for the mocks to share.
+        $global:ReviewAnswers = [Collections.Generic.Queue[string]]::new()
+        foreach ($answer in @('1', 'DELETE', 'Q')) { $global:ReviewAnswers.Enqueue($answer) }
+        $global:ReviewedDeletes = @()
+        Mock -ModuleName Bakunawa.UI Read-Host { $global:ReviewAnswers.Dequeue() }
+        Mock -ModuleName Bakunawa.UI Clear-ReviewedOrphans { param($Path) $global:ReviewedDeletes += $Path }
+        Show-OrphanScanResults -ScanResult $scan -Interactive
+        $global:ReviewedDeletes | Should -Be @('C:\fixture\old-cache')
     }
 }

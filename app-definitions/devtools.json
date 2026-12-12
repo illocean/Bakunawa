@@ -107,7 +107,8 @@
     "process": null,
     "category": "Dev Caches",
     "locations": [
-      { "env": "LOCALAPPDATA", "path": "uv/cache" }
+      { "env": "LOCALAPPDATA", "path": "uv/cache" },
+      { "env": "LOCALAPPDATA", "path": "uv/cache", "mode": "entry", "entryType": "directory", "entryPatterns": [".tmp*"], "minAgeDays": 1 }
     ]
   },
   {

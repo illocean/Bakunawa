@@ -4,7 +4,10 @@ function Write-ScanLogText {
     param([AllowEmptyString()][string]$Text = '')
     if ($script:ReadOnlyOutput) { return }
     # Keep logs readable even when a path contains terminal control characters.
-    $plain = $Text -replace '\x1B\[[0-?]*[ -/]*[@-~]', '' -replace '[\x00-\x08\x0B-\x1F\x7F]', ''
+    # CR is stripped (with CRLF collapsed to LF) so a crafted path cannot forge
+    # a fake 'RUN FINISHED' line; LF survives because callers may pass wrapped
+    # multi-line text through Write-ReportRow.
+    $plain = ($Text -replace '\x1B\[[0-?]*[ -/]*[@-~]', '') -replace "`r`n", "`n" -replace '[\x00-\x09\x0B-\x1F\x7F]', ''
     if ($script:ScanLogWriter) {
         try { $script:ScanLogWriter.WriteLine($plain) }
         catch {

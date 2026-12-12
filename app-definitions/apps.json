@@ -4,7 +4,9 @@
     "process": "Spotify",
     "category": "App Caches",
     "locations": [
-      { "env": "APPDATA", "path": "Spotify/Cache" }
+      { "env": "APPDATA", "path": "Spotify/Cache" },
+      { "env": "LOCALAPPDATA", "path": "Spotify/component_crx_cache" },
+      { "env": "LOCALAPPDATA", "path": "Spotify/Browser/Cache" }
     ]
   },
   {
@@ -137,6 +139,14 @@
     "category": "App Caches",
     "locations": [
       { "env": "COMMONPROGRAMFILES86", "path": "Google/GoogleUpdater/crx_cache", "mode": "entry", "entryType": "file", "entryPatterns": ["*"] }
+    ]
+  },
+  {
+    "name": "VS Express installer leftovers (drive root)",
+    "process": null,
+    "category": "App Caches",
+    "locations": [
+      { "env": "SystemDrive", "path": ".", "mode": "entry", "entryType": "file", "entryPatterns": ["VS_EXPBSLN_*.CAB", "VS_EXPBSLN_*.MSI"], "minAgeDays": 30 }
     ]
   }
 ]

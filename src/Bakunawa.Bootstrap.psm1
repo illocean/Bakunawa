@@ -114,7 +114,17 @@ function Initialize-BakunawaSession {
     Initialize-ConfigModule -ConfigPath $ConfigPath
     $config = Get-UserConfig -ConfigPath $ConfigPath
 
+    # Drop configured roots the scanner would reject (non-C: or unsafe), mirroring its skip behavior.
+    if ($config.scanSettings -and $config.scanSettings.roots) {
+        $config.scanSettings.roots = @($config.scanSettings.roots | Where-Object { if ([Bakunawa.Scanner]::IsAllowedPath([string]$_)) { $true } else { Write-Warning "Dropping scan root outside the C: boundary: $_"; $false } })
+    }
+    if ($ScanRoot) {
+        $ScanRoot = @($ScanRoot | Where-Object { if ([Bakunawa.Scanner]::IsAllowedPath([string]$_)) { $true } else { Write-Warning "Dropping -ScanRoot outside the C: boundary: $_"; $false } })
+    }
+
     $exclusions = @()
+    if ($config.exclusions.userCustomExclusions) { $exclusions += @($config.exclusions.userCustomExclusions) }
+    # extraExcludePaths is a legacy alias for exclusions.userCustomExclusions; keep reading it for configs that still carry it.
     if ($config.extraExcludePaths) { $exclusions += @($config.extraExcludePaths) }
     if ($ExtraExcludePath) { $exclusions += @($ExtraExcludePath) }
 
@@ -122,7 +132,7 @@ function Initialize-BakunawaSession {
     Set-UiOptions -NoAnimations:$NoAnimations
 
     # Store the scope; the state is built when a mode asks for it.
-    Set-CleanupSessionScope -Config $config -ScanRoot $ScanRoot -ExtraExcludePath $exclusions -VerboseScan:$VerboseScan
+    Set-CleanupSessionScope -Config $config -ScanRoot $ScanRoot -ExtraExcludePath $exclusions -VerboseScan:$VerboseScan -Aggressive:($Mode -eq 'Aggressive')
 
     return [PSCustomObject]@{ Config = $config; Exclusions = $exclusions }
 }

@@ -74,10 +74,7 @@ Describe 'Phase 1: Preview Safety & Direct Deletion' {
         $script:ExcludedPaths = $null
 
         # Act
-        Clear-CachedOrphans
-
-        # Assert - should complete without throwing in Preview
-        $? | Should -Be $true
+        { Clear-CachedOrphans } | Should -Not -Throw
     }
 
     It 'Remove-ItemSafely deletes directly and frees the space' {
@@ -119,7 +116,8 @@ Describe 'Phase 1: Preview Safety & Direct Deletion' {
         $result = Measure-AndClear -Path $testDir -Category 'Test' -EnsureDirectory
 
         # Assert
-        $? | Should -Be $true
+        { $result } | Should -Not -Throw
+        Test-Path -LiteralPath $testDir | Should -BeTrue -Because '-EnsureDirectory creates the target'
     }
 }
 
@@ -194,7 +192,7 @@ Describe 'Phase 2: Get-InstalledApplicationNames' {
         $deduplicated = @($names | Sort-Object -Unique)
 
         # Assert
-        @($names).Count | Should -BeGreaterOrEqual $deduplicated.Count -Because 'deduplication should never increase count'
+        @($names).Count | Should -Be $deduplicated.Count -Because 'the returned list is already deduplicated, so counts must be equal'
     }
 }
 
@@ -204,15 +202,43 @@ Describe 'Phase 2: Get-InstalledApplicationNames' {
 
 Describe 'Phase 3: Find-OrphanFolders Real Risk Tiers' {
 
-    BeforeEach {
-        $script:tmpRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("phase3_test_$([guid]::NewGuid().ToString('N'))")
-        New-Item -ItemType Directory -Path $script:tmpRoot -Force | Out-Null
+    # The fixture lives under a GUID dir on C: ($TestDrive may be off-C: on
+    # this machine and Find-OrphanFolders rejects non-C: roots), so nothing
+    # touches a live profile. Discovery shares the Cleanup module's $script:
+    # state owner, so it must be initialized with the fixture root rather
+    # than mocked at the top level.
+    BeforeAll {
+        function New-OldFile([string]$Path, [int]$Bytes = 128) {
+            $null = New-Item -ItemType Directory -Path (Split-Path -Parent $Path) -Force
+            [IO.File]::WriteAllBytes($Path, (New-Object byte[] $Bytes))
+            (Get-Item -LiteralPath $Path).LastWriteTimeUtc = [DateTime]::UtcNow.AddDays(-90)
+        }
+        function Set-OldTree([string]$Path) {
+            Get-ChildItem -LiteralPath $Path -Recurse -Force | Sort-Object { $_.FullName.Length } -Descending | ForEach-Object {
+                $_.LastWriteTimeUtc = [DateTime]::UtcNow.AddDays(-90)
+            }
+            (Get-Item -LiteralPath $Path).LastWriteTimeUtc = [DateTime]::UtcNow.AddDays(-90)
+        }
+        function Initialize-FixtureScan([string]$Root) {
+            Initialize-CleanupState -Config (Get-DefaultConfig) -ScanRoot @($Root) -ExtraExcludePath @()
+            Mock -ModuleName Bakunawa.Cleanup Get-ScanDriveRoots { @($Root) }
+            Mock -ModuleName Bakunawa.Cleanup Get-InstalledApplicationNames { @('Installed Example') }
+            Mock -ModuleName Bakunawa.Cleanup Get-ScanExclusions { @() }
+            Mock -ModuleName Bakunawa.Cleanup Get-ScanTempRoots { @() }
+            # Discovery reads its preview flag and result cache from the module
+            # scope, so both are reset explicitly per test.
+            & (Get-Module Bakunawa.Cleanup) {
+                $script:IsPreview = $true
+                $script:OrphanCache = $null
+                $script:OrphanCacheTime = $null
+                $script:OrphanCacheKey = $null
+            }
+        }
+    }
 
-        $script:IsPreview = $true
-        $script:RunningProcesses = @()
-        $script:ExcludedPaths = $null
-        $script:OrphanCache = $null
-        $script:OrphanCacheTime = $null
+    BeforeEach {
+        $script:tmpRoot = "C:\Temp\bakunawa-orphanscan-fixture_$([guid]::NewGuid().ToString('N'))"
+        New-Item -ItemType Directory -Path $script:tmpRoot -Force | Out-Null
     }
 
     AfterEach {
@@ -221,84 +247,71 @@ Describe 'Phase 3: Find-OrphanFolders Real Risk Tiers' {
         }
     }
 
-    It 'orphan findings include Tier classification' {
-        # Arrange / Act
-        $findings = Find-OrphanFolders
-
-        # Assert - if findings exist, they should have Tier property
-        if ($findings -and @($findings).Count -gt 0) {
-            $findings[0] | Get-Member -MemberType NoteProperty | Select-Object -ExpandProperty Name | Should -Contain 'Tier'
-        }
-    }
-
-    It 'Tier1 findings have SafeDelete property set to $true' {
-        # Arrange / Act
-        $findings = Find-OrphanFolders
-
-        # Assert
-        $tier1 = @($findings | Where-Object { $_.Tier -eq 'Tier1' })
-        if ($tier1.Count -gt 0) {
-            foreach ($finding in $tier1) {
-                $finding.SafeDelete | Should -Be $true -Because 'Tier1 must have SafeDelete=$true'
-            }
-        }
-    }
-
-    It 'Tier2/3 findings have SafeDelete property set to $false' {
-        # Arrange / Act
-        $findings = Find-OrphanFolders
-
-        # Assert
-        $tier2Plus = @($findings | Where-Object { $_.Tier -in 'Tier2','Tier3' })
-        if ($tier2Plus.Count -gt 0) {
-            foreach ($finding in $tier2Plus) {
-                $finding.SafeDelete | Should -Be $false -Because "Tier2/3 must have SafeDelete=`$false"
-            }
-        }
-    }
-
-    It 'orphan findings include RiskLevel property (Low, Medium, High)' {
-        # Arrange / Act
-        $findings = Find-OrphanFolders
-
-        # Assert
-        if ($findings.Count -gt 0) {
-            foreach ($finding in $findings) {
-                $finding.RiskLevel | Should -Match '^(Low|Medium|High)$' -Because 'each finding must have a valid risk level'
-            }
-        }
-    }
-
-    It 'orphan findings include RiskScore property' {
-        # Arrange / Act
-        $findings = Find-OrphanFolders
-
-        # Assert
-        if ($findings.Count -gt 0) {
-            $findings[0] | Get-Member -MemberType NoteProperty | Select-Object -ExpandProperty Name | Should -Contain 'RiskScore'
-        }
-    }
-
-    It 'running process collision prevents deletion of active process folder' {
+    It 'classifies seeded old cache and empty folders with exact tier and safety fields' {
         # Arrange
-        $script:RunningProcesses = @('svchost', 'explorer')
+        New-OldFile "$script:tmpRoot/old-cache/cache/data.bin" 2048
+        $null = New-Item -ItemType Directory -Path "$script:tmpRoot/old-empty"
+        Set-OldTree $script:tmpRoot
 
         # Act
-        $findings = Find-OrphanFolders
+        Initialize-FixtureScan $script:tmpRoot
+        $findings = @(Find-OrphanFolders -Refresh)
 
-        # Assert
-        $processNames = @($findings | ForEach-Object { $_.Name.ToLower() })
-        foreach ($proc in $script:RunningProcesses) {
-            $processNames | Should -Not -Contain $proc.ToLower() -Because 'running process names must be skipped'
-        }
+        # Assert - the scan really saw the fixture, not an empty root
+        $cache = $findings | Where-Object Path -eq "$script:tmpRoot\old-cache\cache"
+        $cache.Path | Should -Not -BeNullOrEmpty
+        $cache.Category | Should -Be 'Stale cache folder'
+        $cache.Tier | Should -Be 'Tier2'
+        $cache.SafeDelete | Should -BeFalse -Because 'a name-only cache match has no evidence rule and is review-only'
+        $cache.RiskLevel | Should -Be 'Medium'
+        $cache.RiskScore | Should -Be 50
+        $cache.Size | Should -Be 2048
+        $empty = $findings | Where-Object Path -eq "$script:tmpRoot\old-empty"
+        $empty.Category | Should -Be 'Stale empty folder'
+        $empty.SafeDelete | Should -BeFalse
+        $findings.Count | Should -Be 2 -Because 'exactly the two seeded folders are old enough and cache-like'
+        @($findings | Where-Object SafeDelete).Count | Should -Be 0
     }
 
-    It 'orphan findings retrieval completes successfully' {
-        # Arrange / Act
-        $findings = Find-OrphanFolders
+    It 'does not report a folder that gained a recent file as stale' {
+        # Arrange - old data, then a genuinely recent file (Set-OldTree would
+        # age it again, so stamp it now afterwards).
+        New-OldFile "$script:tmpRoot/cache/data.bin" 1024
+        New-OldFile "$script:tmpRoot/cache/active.bin"
+        Set-OldTree "$script:tmpRoot/cache"
+        (Get-Item -LiteralPath "$script:tmpRoot/cache/active.bin").LastWriteTimeUtc = [DateTime]::UtcNow
 
-        # Assert - function executes without error
-        $? | Should -Be $true
+        # Act
+        Initialize-FixtureScan $script:tmpRoot
+        $findings = @(Find-OrphanFolders -Refresh)
+
+        # Assert - the recent child makes the whole tree too new
+        $findings.Count | Should -Be 0
+    }
+
+    It 'returns findings carrying the documented tier properties when fixtures exist' {
+        # Arrange
+        New-OldFile "$script:tmpRoot/stale-cache/cache/data.bin" 512
+        $null = New-Item -ItemType Directory -Path "$script:tmpRoot/stale-empty"
+        Set-OldTree $script:tmpRoot
+
+        # Act
+        Initialize-FixtureScan $script:tmpRoot
+        $findings = @(Find-OrphanFolders -Refresh)
+
+        # Assert - non-vacuous count plus per-finding shape
+        $findings.Count | Should -Be 2
+        foreach ($finding in $findings) {
+            $finding.Path | Should -Not -BeNullOrEmpty
+            $finding.Size | Should -BeGreaterOrEqual 0
+            $finding.Category | Should -Not -BeNullOrEmpty
+            $finding.Tier | Should -BeIn @('Tier1','Tier2')
+            $finding.RiskLevel | Should -BeIn @('Low','Medium','High')
+            $finding.SafeDelete -is [bool] | Should -BeTrue
+        }
+        # No orphan evidence in these fixtures, so both stay review-only.
+        @($findings | Where-Object Tier -eq 'Tier2' | Where-Object SafeDelete).Count | Should -Be 0
+        @($findings | Where-Object Tier -eq 'Tier2' | Where-Object { -not $_.SafeDelete }).Count | Should -Be 2
     }
 }
 
@@ -309,95 +322,141 @@ Describe 'Phase 3: Find-OrphanFolders Real Risk Tiers' {
 
 Describe 'Phase 4: Distinct Category Measurements' {
 
-    BeforeEach {
-        $script:tmpRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("phase4_test_$([guid]::NewGuid().ToString('N'))")
-        New-Item -ItemType Directory -Path $script:tmpRoot -Force | Out-Null
-
-        $script:IsPreview = $true
-        $script:RunningProcesses = @()
-        $script:ExcludedPaths = $null
-
-        # Fixed-shape fixture: these tests assert the measurement surface (distinct
-        # task count, Task/EstimatedBytes/FileCount properties, System Caches and
-        # Orphan Scan present), not live disk sizes. Mocking keeps the suite fast
-        # and deterministic instead of walking the real drive ~27s per call.
-        Mock Get-CleanupPotential {
-            param([string]$Mode = 'Standard', [string]$TaskName)
-            @(
-                [pscustomobject]@{ Task = 'System Caches';  Target = 'System Caches';  EstimatedBytes = [long]1024; FileCount = 1; Status = 'measured' }
-                [pscustomobject]@{ Task = 'Browser Caches'; Target = 'Browser Caches'; EstimatedBytes = [long]2048; FileCount = 2; Status = 'measured' }
-                [pscustomobject]@{ Task = 'Orphan Scan';    Target = 'Orphan Scan';    EstimatedBytes = [long]0;    FileCount = 0; Status = 'measured' }
-            )
+    BeforeAll {
+        function New-OldFile([string]$Path, [int]$Bytes = 128) {
+            $null = New-Item -ItemType Directory -Path (Split-Path -Parent $Path) -Force
+            [IO.File]::WriteAllBytes($Path, (New-Object byte[] $Bytes))
+            (Get-Item -LiteralPath $Path).LastWriteTimeUtc = [DateTime]::UtcNow.AddDays(-90)
+        }
+        function Set-OldTree([string]$Path) {
+            Get-ChildItem -LiteralPath $Path -Recurse -Force | Sort-Object { $_.FullName.Length } -Descending | ForEach-Object {
+                $_.LastWriteTimeUtc = [DateTime]::UtcNow.AddDays(-90)
+            }
+            (Get-Item -LiteralPath $Path).LastWriteTimeUtc = [DateTime]::UtcNow.AddDays(-90)
         }
     }
 
+    # Measurements come from the real Get-CleanupPotential, so the fixture roots
+    # are redirected through the environment the arms read (CoverageBoost
+    # pattern). A fake app definition pointing into the fixture gives an exact
+    # estimate for the Browser Caches arm; nothing is mocked on the measurement
+    # function itself.
+    BeforeEach {
+        # C:-rooted fixture ($TestDrive may be off-C: here; the cleaner is C:-only).
+        # The phase4_test_ prefix also matches the file-level Get-DirectorySize
+        # mock's real-sizing allowlist (BeforeAll), so measurements are real.
+        $script:tmpRoot = "C:\Temp\phase4_test_$([guid]::NewGuid().ToString('N'))"
+        New-Item -ItemType Directory -Path $script:tmpRoot -Force | Out-Null
+
+        $script:origLocalAppData = $env:LOCALAPPDATA
+        $script:origAppData      = $env:APPDATA
+        $script:origTemp         = $env:TEMP
+        $script:origUsername     = $env:USERNAME
+
+        $env:LOCALAPPDATA = $script:tmpRoot
+        $env:APPDATA      = $script:tmpRoot
+        $env:TEMP         = $script:tmpRoot
+        $env:USERNAME     = 'pester-user'
+
+        # Initialize after the redirection so the module's location state follows
+        # the fixture roots, and force preview in the module scope (cleanup only
+        # deletes when this flag is false).
+        Initialize-CleanupState -Config (Get-DefaultConfig) -ScanRoot @($script:tmpRoot) -ExtraExcludePath @()
+        & (Get-Module Bakunawa.Cleanup) { $script:IsPreview = $true }
+    }
+
     AfterEach {
+        $env:LOCALAPPDATA = $script:origLocalAppData
+        $env:APPDATA      = $script:origAppData
+        $env:TEMP         = $script:origTemp
+        $env:USERNAME     = $script:origUsername
         if ($script:tmpRoot -and (Test-Path -LiteralPath $script:tmpRoot)) {
             Remove-Item -LiteralPath $script:tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
 
-    It 'Get-CleanupPotential returns measurements for multiple cleanup categories' {
-        # Arrange / Act
-        $potential = Get-CleanupPotential -Mode Standard
-
-        # Assert
-        $potential | Should -Not -BeNullOrEmpty
-        $tasks = @($potential | ForEach-Object Task | Sort-Object -Unique)
-        $tasks.Count | Should -BeGreaterOrEqual 3 -Because 'should have multiple task types'
-    }
-
-    It 'Get-CleanupPotential returns objects with Task, EstimatedBytes, and FileCount properties' {
-        # Arrange / Act
-        $potential = Get-CleanupPotential -Mode Standard
-
-        # Assert
-        if ($potential.Count -gt 0) {
-            $potential[0] | Get-Member -MemberType NoteProperty | Select-Object -ExpandProperty Name | Should -Contain 'Task'
-            $potential[0] | Get-Member -MemberType NoteProperty | Select-Object -ExpandProperty Name | Should -Contain 'EstimatedBytes'
-        }
-    }
-
-    It 'System Caches category is measured' {
-        # Arrange / Act
-        $potential = Get-CleanupPotential -Mode Standard
-
-        # Assert
-        $systemCaches = @($potential | Where-Object { $_.Task -eq 'System Caches' })
-        $systemCaches.Count | Should -BeGreaterOrEqual 1 -Because 'System Caches must be measured'
-    }
-
-    It 'Orphan Scan category is measured' {
-        # Arrange / Act
-        $potential = Get-CleanupPotential -Mode Standard
-
-        # Assert
-        $orphanScan = @($potential | Where-Object { $_.Task -eq 'Orphan Scan' })
-        $orphanScan.Count | Should -BeGreaterOrEqual 1 -Because 'Orphan Scan must be measured'
-    }
-
-    It 'Clear-CachedOrphans processes only SafeDelete=true findings' {
+    It 'measures a seeded browser cache through the real Get-CleanupPotential' {
         # Arrange
-        $script:IsPreview = $false
+        $cacheDir = Join-Path $script:tmpRoot 'Fake\Default\Cache'
+        $null = New-Item -ItemType Directory -Path $cacheDir -Force
+        [System.IO.File]::WriteAllBytes((Join-Path $cacheDir 'data.bin'), (New-Object byte[] 4194304)) # 4 MB
+        # Mocks execute in the Cleanup module scope, where $script: is not the
+        # test's scope; publish the fixture path globally for the mock to read.
+        $global:Phase4BrowserCachePath = $cacheDir
+        Mock -ModuleName Bakunawa.Cleanup Get-AllAppDefinitions {
+            param([string]$Category)
+            @([pscustomobject]@{
+                Name = 'FakeBrowser'; Path = $global:Phase4BrowserCachePath
+                Env = 'LOCALAPPDATA'; Process = $null; Category = 'Browser Caches'; SourceFile = 'fixture.json'
+            })
+        }
 
         # Act
-        Clear-CachedOrphans
+        $potential = @(Get-CleanupPotential -Mode Standard -TaskName 'Browser Caches')
 
-        # Assert - should complete without error
-        $? | Should -Be $true
+        # Assert - the real arm measured the fixture file
+        $potential.Count | Should -Be 1
+        $row = $potential[0]
+        $row.Task | Should -Be 'Browser Caches'
+        $row.Target | Should -Be 'Browser Caches'
+        $row.Status | Should -Not -Be 'not-measured'
+        $row.EstimatedBytes | Should -BeGreaterOrEqual 4MB -Because 'the 4 MB fixture file must be measured'
+        $row.FileCount | Should -BeGreaterOrEqual 1
     }
 
-    It 'Find-OrphanFolders returns findings with SafeDelete property' {
+    It 'returns rows with the real measurement surface for Standard mode' {
         # Arrange / Act
-        $findings = Find-OrphanFolders
+        $potential = @(Get-CleanupPotential -Mode Standard)
+
+        # Assert - one row per task, numeric and non-negative, with the real
+        # property names (Task/Target/EstimatedBytes/FileCount/Status).
+        $potential.Count | Should -BeGreaterThan 3
+        $tasks = @($potential | ForEach-Object Task | Sort-Object -Unique)
+        $tasks.Count | Should -Be $potential.Count -Because 'each task must yield exactly one row'
+        foreach ($row in $potential) {
+            $row.PSObject.Properties['Task'] | Should -Not -BeNullOrEmpty
+            $row.PSObject.Properties['EstimatedBytes'] | Should -Not -BeNullOrEmpty
+            $row.PSObject.Properties['FileCount'] | Should -Not -BeNullOrEmpty
+            $row.EstimatedBytes | Should -BeGreaterOrEqual 0 -Because 'byte count cannot be negative'
+            $row.FileCount | Should -BeGreaterOrEqual 0 -Because 'file count cannot be negative'
+            $row.Status | Should -Not -BeNullOrEmpty
+        }
+        @($potential | Where-Object Task -eq 'System Caches').Count | Should -Be 1
+    }
+
+    It 'Clear-CachedOrphans in preview keeps a seeded old temp file' {
+        # Arrange
+        $scratch = Join-Path $script:tmpRoot 'scratch'
+        $null = New-Item -ItemType Directory -Path $scratch -Force
+        $oldFile = Join-Path $scratch 'old.tmp'
+        [System.IO.File]::WriteAllBytes($oldFile, (New-Object byte[] 512))
+        (Get-Item -LiteralPath $oldFile).LastWriteTimeUtc = [DateTime]::UtcNow.AddDays(-90)
+        & (Get-Module Bakunawa.Cleanup) { $script:IsPreview = $true }
+
+        # Act
+        { Clear-CachedOrphans } | Should -Not -Throw
+
+        # Assert - preview deletes nothing
+        Test-Path -LiteralPath $oldFile | Should -BeTrue
+    }
+
+    It 'Find-OrphanFolders returns findings with SafeDelete property and fixture findings only' {
+        # Arrange
+        New-OldFile "$script:tmpRoot/stale-cache/cache/data.bin" 512
+        $null = New-Item -ItemType Directory -Path "$script:tmpRoot/stale-empty"
+        Set-OldTree $script:tmpRoot
+        & (Get-Module Bakunawa.Cleanup) { $script:IsPreview = $true; $script:OrphanCache = $null; $script:OrphanCacheTime = $null; $script:OrphanCacheKey = $null }
+
+        # Act
+        $findings = @(Find-OrphanFolders -Refresh)
 
         # Assert
-        if ($findings.Count -gt 0) {
-            foreach ($finding in $findings) {
-                $finding | Get-Member -MemberType NoteProperty | Select-Object -ExpandProperty Name | Should -Contain 'SafeDelete'
-                $finding.SafeDelete -is [bool] | Should -Be $true -Because 'SafeDelete must be boolean'
-            }
+        $findings.Count | Should -Be 2
+        foreach ($finding in $findings) {
+            $finding | Get-Member -MemberType NoteProperty | Select-Object -ExpandProperty Name | Should -Contain 'SafeDelete'
+            $finding.SafeDelete -is [bool] | Should -BeTrue -Because 'SafeDelete must be boolean'
         }
+        @($findings | Where-Object Path -like "$script:tmpRoot\*").Count | Should -Be 2 -Because 'only seeded fixture candidates are returned'
     }
 }
 

@@ -34,7 +34,8 @@ namespace Bakunawa {
             if (String.IsNullOrWhiteSpace(path)) return "Empty path";
             path = path.Replace('/', '\\');
             // Reject .. segments: Path.GetFullPath would resolve them to an ancestor, bypassing the root check.
-            if (path.IndexOf("..", StringComparison.Ordinal) >= 0) return "Parent traversal (..) is not allowed: " + path;
+            foreach (string segment in path.Split(new char[] { '\\' }, StringSplitOptions.RemoveEmptyEntries))
+                if (segment == "..") return "Parent traversal (..) is not allowed: " + path;
             if (!path.StartsWith("C:\\", StringComparison.OrdinalIgnoreCase) || path.IndexOf(':', 2) >= 0) return "C: only; absolute local paths required";
             try {
                 string full = Path.GetFullPath(path);
@@ -172,6 +173,12 @@ namespace Bakunawa {
             if (Blocked(path, exclusions)) throw new IOException("Protected cleanup target: " + path);
             for (var parent = new DirectoryInfo(Path.GetDirectoryName(path)); parent != null; parent = parent.Parent)
                 if (IsLink(parent)) throw new IOException("Reparse point in target ancestry: " + parent.FullName);
+            // Final-component reparse guard (defense in depth behind IsAllowedPath).
+            // Existence-gated: Attributes of a missing path reads as -1, which would
+            // falsely trip IsLink; a missing target falls through to Walk's own error.
+            try { if ((Directory.Exists(path) || File.Exists(path)) && IsLink(new DirectoryInfo(path))) throw new IOException("Reparse point or offline target: " + path); }
+            catch (IOException) { throw; }
+            catch { }
             if (File.Exists(path)) {
                 var file = new FileInfo(path);
                 if (IsLink(file)) throw new IOException("Reparse point or offline file: " + path);

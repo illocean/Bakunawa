@@ -39,14 +39,15 @@ function Register-CleanupError {
 
 function Add-CleanupRecord {
     param([string]$Path, [string]$Category, [Nullable[long]]$Bytes, [string]$Reason,
-        [string]$Detail, $Measurement, [string]$Detector = 'Cleanup', [string]$Tier = 'Tier1', $Finding)
+        [string]$Detail, $Measurement, [string]$Detector = 'Cleanup', [string]$Tier = 'Tier1', $Finding, [string[]]$Exclusions = $null)
     if (-not $script:Planning) { return }
+    if ($null -eq $script:CandidateRecords) { $script:CandidateRecords = [Collections.Generic.List[object]]::new() }
     if ($script:ActiveCategory) { $Category = $script:ActiveCategory }
     if (-not $Category) { $Category = 'Discovery' }
     $script:CandidateRecords.Add([pscustomobject]@{
         Path = $Path; Category = $Category; Bytes = $Bytes; Reason = $Reason; Detail = $Detail
         Status = $(if ($Reason) { 'Skipped' } else { 'Eligible' }); Measurement = $Measurement
-        Detector = $Detector; Tier = $Tier; Finding = $Finding; ActedBytes = 0L; OutcomeKnown = $true
+        Detector = $Detector; Tier = $Tier; Finding = $Finding; Exclusions = $Exclusions; ActedBytes = 0L; OutcomeKnown = $true
     })
 }
 
@@ -91,7 +92,11 @@ function Remove-ItemSafely {
         # Defaults to every core exclusion. Only a caller that owns a narrower scope
         # (Downloads maintenance) may pass a set derived from it, never an empty one.
         [string[]]$Exclusions = $null,
-        [switch]$Preview
+        [switch]$Preview,
+        # Transient staging directories are gated at the entry level (extension,
+        # age, busy) and legitimately contain package.json etc.; their caller opts
+        # out of the directory-content guard. File targets are always guarded.
+        [switch]$AllowProtectedContent
     )
     if ($null -eq $Exclusions -or $Exclusions.Count -eq 0) { $Exclusions = [string[]]@(Get-CoreExcludedPaths) }
     $script:PartialActedBytes = 0L
@@ -103,14 +108,29 @@ function Remove-ItemSafely {
     }
     $measurement = [Bakunawa.Scanner]::Inspect($resolved, $Exclusions)
     if ($script:Planning) {
-        Add-CleanupRecord -Path $resolved -Category $Reason -Bytes $measurement.Bytes -Measurement $measurement -Detector $DetectorName -Tier $Tier -Finding $script:CurrentOrphan
+        Add-CleanupRecord -Path $resolved -Category $Reason -Bytes $measurement.Bytes -Measurement $measurement -Detector $DetectorName -Tier $Tier -Finding $script:CurrentOrphan -Exclusions $Exclusions
         return [long]$measurement.Bytes
     }
     if ($Preview -or $script:IsPreview) { return [long]$measurement.Bytes }
     if ($Tier -eq 'Tier3') { throw "Report-only candidate: $resolved" }
+    # Protected config extensions are consulted on every deletion path, including
+    # general caches: a file target must never be a config file, and a directory
+    # target must never contain one. Same fail-closed rule as transient cleanup,
+    # applied at this single choke point.
+    $item = Get-Item -LiteralPath $resolved -Force -ErrorAction Stop
+    if (-not $item.PSIsContainer) {
+        if (Test-ProtectedFileExtension $item.Name) { throw "Protected file extension: $resolved" }
+    } elseif (-not $AllowProtectedContent) {
+        $protectedChild = @(Get-ChildItem -LiteralPath $resolved -Recurse -File -Force -ErrorAction SilentlyContinue |
+            Where-Object { Test-ProtectedFileExtension $_.Name }) | Select-Object -First 1
+        if ($protectedChild) { throw "Protected file extension inside target: $($protectedChild.FullName)" }
+    }
     # Quarantine was removed: every delete is final, which is what actually frees the space.
     # Re-inspect immediately before the mutation so nothing is deleted on a stale measurement.
-    $null = [Bakunawa.Scanner]::Inspect($resolved, $Exclusions)
+    # Growth-only drift rule, mirrored from Test-CandidateChanged: same-or-smaller
+    # still proceeds (live caches rewrite constantly), growth is abandoned un-deleted.
+    $reinspected = [Bakunawa.Scanner]::Inspect($resolved, $Exclusions)
+    if (Test-CandidateChanged -Before $measurement -After $reinspected) { throw "Changed since measurement: $resolved" }
     try { Remove-Item -LiteralPath $resolved -Recurse -Force -ErrorAction Stop }
     catch {
         $failure = $_
@@ -121,7 +141,9 @@ function Remove-ItemSafely {
         throw $failure
     }
     if (Test-Path -LiteralPath $resolved) { throw "Target remains after removal: $resolved" }
-    return [long]$measurement.Bytes
+    # Report the fresh measurement when it differs: growth already threw above, so
+    # same-or-smaller means the re-inspected bytes are what was actually accounted.
+    return [long]$reinspected.Bytes
 }
 
 # Recursively expands {placeholder} tokens in a path by enumerating matching
@@ -503,7 +525,9 @@ function Clear-TransientEntries {
             continue
         }
         try {
-            $size = Remove-ItemSafely -Path $match.FullName -Reason $Category -Preview:$script:IsPreview
+            # Directory entries were gated by Get-TransientEntryMatches (entry
+            # extension, age, busy); staging trees legitimately hold package.json.
+            $size = Remove-ItemSafely -Path $match.FullName -Reason $Category -Preview:$script:IsPreview -AllowProtectedContent:($match.IsContainer)
             $script:BytesFreed += $size
             $script:TaskBytes += $size
             $script:TaskCleared++
@@ -597,11 +621,16 @@ function Measure-AndClear {
     }
     try {
         try { $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop }
-        catch [Management.Automation.ItemNotFoundException] { return $false }
+        catch [Management.Automation.ItemNotFoundException] {
+            if ($EnsureDirectory -and -not $script:IsPreview -and [Bakunawa.Scanner]::IsAllowedPath($Path)) {
+                New-Item -ItemType Directory -Path $Path -Force -ErrorAction Stop | Out-Null
+                $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+            } else { return $false }
+        }
         if (-not $item.PSIsContainer) { return $false }
         Write-ReviewLine ("{0}: {1}" -f $(if ($script:IsPreview) { 'Measuring' } else { 'Processing' }), $Path) -ForegroundColor Gray
         # Preserve the cache root and process siblings independently when one is locked.
-        $size = 0L; $processed = 0
+        $size = 0L; $processed = 0; $failed = 0
         foreach ($item in (Get-ChildItem -LiteralPath $Path -Force -ErrorAction Stop)) {
             # A child that is excluded, or that holds an exclusion, is left alone:
             # sweeping the parent must not take a protected path with it.
@@ -613,11 +642,16 @@ function Measure-AndClear {
             try {
                 $size += Remove-ItemSafely -Path $item.FullName -Reason $(if ($Category) { $Category } else { 'Cache cleanup' }) -Preview:$script:IsPreview
                 $processed++
-            } catch { Register-CleanupError -Path $item.FullName -Category $Category -Message $_.Exception.Message }
+            } catch { $failed++; Register-CleanupError -Path $item.FullName -Category $Category -Message $_.Exception.Message }
         }
         if ($processed -eq 0) { return $false }
-        if ($null -eq $script:ProcessedCacheRoots) { $script:ProcessedCacheRoots = New-TrackedSet }
-        [void]$script:ProcessedCacheRoots.Add($Path)
+        # Only a fully cleared root is marked processed. A partial failure keeps the
+        # root retryable on a later call in the same process instead of silently
+        # abandoning the failed children.
+        if ($failed -eq 0) {
+            if ($null -eq $script:ProcessedCacheRoots) { $script:ProcessedCacheRoots = New-TrackedSet }
+            [void]$script:ProcessedCacheRoots.Add($Path)
+        }
         $script:BytesFreed += $size
         if (-not $script:CategorySizes) { $script:CategorySizes = @{} }
         if ($Category) { $script:CategorySizes[$Category] += $size }
@@ -687,7 +721,19 @@ function Get-CleanupPotential {
         $count = 0
         switch ($currentTask) {
             'System Caches' {
-                foreach ($t in @((Get-EnvPath 'TEMP'), (Join-EnvPath 'LOCALAPPDATA' 'Temp'), $script:SysLoc.WindowsTemp)) {
+                # Mirror Clear-SystemCaches: same roots, same dedupe and stale gate
+                # for the temp/tmp scratch roots.
+                # WER containers are measured by the dated specs below, not wholesale.
+                $sysTargets = @(
+                    (Get-EnvPath 'TEMP'), (Join-EnvPath 'LOCALAPPDATA' 'Temp'),
+                    $script:SysLoc.WindowsTemp, (Join-EnvPath 'LOCALAPPDATA' 'CrashDumps'),
+                    $script:SysLoc.NetDownloader, $script:SysLoc.SoftDistDL, $script:SysLoc.DeliveryOpt,
+                    (Join-Path (Get-EnvPath 'SystemDrive') 'temp'),
+                    (Join-Path (Get-EnvPath 'SystemDrive') 'tmp')
+                ) | Where-Object { $_ } | ForEach-Object { Resolve-FullPath $_ } |
+                    Where-Object { $_ -notmatch '^[A-Za-z]:\\(temp|tmp)$' -or (Test-DirectoryFullyStale $_) } |
+                    Select-Object -Unique
+                foreach ($t in $sysTargets) {
                     if ($t -and (Test-Path -LiteralPath $t -PathType Container)) {
                         $bytes += Get-DirectorySize $t
                         $count++
@@ -785,23 +831,31 @@ function Get-CleanupPotential {
                 }
             }
             'Dev Caches' {
-                foreach ($d in @(
-                    (Join-EnvPath 'LOCALAPPDATA' 'npm' '_logs'),
-                    (Join-EnvPath 'LOCALAPPDATA' 'pip' 'Cache'),
-                    (Join-EnvPath 'LOCALAPPDATA' 'Yarn' 'Cache')
-                )) {
+                # Mirror Clear-DevCaches' hardcoded devDirs list.
+                $devPotentialDirs = @(
+                (Join-EnvPath 'LOCALAPPDATA' 'npm' '_logs'),
+                (Join-EnvPath 'LOCALAPPDATA' 'pip' 'Cache'),
+                (Join-EnvPath 'LOCALAPPDATA' 'NuGet' 'v3' 'http-cache'),
+                (Join-EnvPath 'LOCALAPPDATA' 'Yarn' 'Cache'),
+                (Join-EnvPath 'LOCALAPPDATA' 'dotnet' 'NuGet' 'v2' 'http-cache'),
+                (Join-EnvPath 'APPDATA' 'Code' 'Cache'),
+                (Join-EnvPath 'USERPROFILE' '.android' 'cache')
+            )
+                foreach ($d in $devPotentialDirs) {
                     if ($d -and (Test-Path -LiteralPath $d -PathType Container)) {
                         $bytes += Get-DirectorySize $d
                         $count++
                     }
                 }
-                # Mirror Clear-DevCaches: bun scratch files in the temp root, aged matches only.
+                # Mirror Clear-DevCaches: bun/npm/yarn scratch files in the temp root, aged matches only.
                 $tmpRoot = Join-EnvPath 'LOCALAPPDATA' 'Temp'
                 if ($tmpRoot -and (Test-Path -LiteralPath $tmpRoot -PathType Container)) {
-                    foreach ($match in @(Get-TransientEntryMatches -Directory $tmpRoot -Patterns @('.bun-*') -EntryType 'file' -MinAgeDays 1)) {
-                        if ($match.Reason -or $null -eq $match.Bytes) { continue }
-                        $bytes += [long]$match.Bytes
-                        $count++
+                    foreach ($pat in @('.bun-*', 'npm-*', 'yarn-*')) {
+                        foreach ($match in @(Get-TransientEntryMatches -Directory $tmpRoot -Patterns @($pat) -EntryType 'file' -MinAgeDays 1)) {
+                            if ($match.Reason -or $null -eq $match.Bytes) { continue }
+                            $bytes += [long]$match.Bytes
+                            $count++
+                        }
                     }
                 }
                 # Process every Dev Caches app definition across app-definitions/*.json
@@ -817,16 +871,17 @@ function Get-CleanupPotential {
                         $expandedPath = $expandedPath -replace '{systemdrive}', $env:SYSTEMDRIVE
                         $expandedPath = $expandedPath -replace '{windows}', $env:WINDIR
                         # Mirror Clear-MavenPartialArtifacts: incomplete downloads only,
-                        # never the dependency store itself.
+                        # never the dependency store itself. Same *.part/*.lastUpdated
+                        # predicate as the deleter, walked with Get-ChildItem so the
+                        # Scanner type filter cannot drop the markers before counting.
                         if ($app.Name -eq 'Maven Repository') {
                             if (Test-Path -LiteralPath $expandedPath -PathType Container) {
-                                foreach ($entry in [Bakunawa.Scanner]::Walk($expandedPath, [string[]]@(Get-CoreExcludedPaths))) {
-                                    if ($entry.Kind -ne 'File' -or -not $entry.Complete) { continue }
-                                    $leaf = [IO.Path]::GetFileName($entry.Path)
-                                    if ($leaf -like '*.part' -or $leaf -like '*.lastUpdated') {
-                                        $bytes += [long]$entry.Bytes
-                                        $count++
-                                    }
+                                $mavenFiles = @(Get-ChildItem -LiteralPath $expandedPath -Recurse -File -Force -ErrorAction SilentlyContinue |
+                                    Where-Object { $_.Name -like '*.part' -or $_.Name -like '*.lastUpdated' })
+                                foreach ($mf in $mavenFiles) {
+                                    if (Test-IsExcludedPath $mf.FullName) { continue }
+                                    $bytes += [long]$mf.Length
+                                    $count++
                                 }
                             }
                             continue
@@ -998,10 +1053,15 @@ function Get-CleanupPotential {
                 }
             }
             'Thumbnail Cache' {
+                # Mirror Clear-ThumbnailCache: only thumbcache_*.db + IconCache.db.
                 $thumbDir = (Join-EnvPath 'LOCALAPPDATA' 'Microsoft\Windows\Explorer')
                 if ($thumbDir -and (Test-Path -LiteralPath $thumbDir -PathType Container)) {
-                    $bytes += Get-DirectorySize $thumbDir
-                    $count++
+                    foreach ($tf in @(Get-ChildItem -LiteralPath $thumbDir -File -Force -ErrorAction SilentlyContinue |
+                        Where-Object { $_.Name -like 'thumbcache_*.db' -or $_.Name -ieq 'IconCache.db' })) {
+                        if (Test-IsExcludedPath $tf.FullName) { continue }
+                        $bytes += [long]$tf.Length
+                        $count++
+                    }
                 }
             }
             'Empty/Stale Folders' {
@@ -1424,12 +1484,24 @@ function Clear-GpuAndShellCaches {
 function Clear-RecycleBinSafe {
     [CmdletBinding()]
     param()
-    # Recycle Bin is cleared only in the execution phase via Clear-RecycleBin; the planning pass measures its size in Get-CleanupPotential's 'Recycle Bin' arm.
+    # Planning runs with IsPreview always true, so an inline Clear-RecycleBin there
+    # would never execute. Queue it like DISM/scoop: the execution phase runs the
+    # queued action only in a real (non-preview) run. A direct call outside a
+    # planning pass (IsPreview=$false, no queued runner) still clears immediately.
     try {
-        if (-not $script:IsPreview) {
+        if ($script:Planning) {
+            $script:PendingActions += [PSCustomObject]@{ Name = 'Recycle Bin'; Category = 'Recycle Bin'; Action = {
+                Write-CommandLog 'RUN' 'Recycle Bin on C:'
+                Clear-RecycleBin -DriveLetter C -Force -ErrorAction Stop
+                Write-CommandLog 'CLEAR' 'Recycle Bin on C:'
+            } }
+            if ($script:IsPreview) { Write-CommandLog 'PREVIEW' 'Recycle Bin on C:' }
+        } elseif (-not $script:IsPreview) {
             Clear-RecycleBin -DriveLetter C -Force -ErrorAction Stop
+            Write-CommandLog 'CLEAR' 'Recycle Bin on C:'
+        } else {
+            Write-CommandLog 'CLEAR PREVIEW' 'Recycle Bin on C:'
         }
-        Write-CommandLog "CLEAR $(if($script:IsPreview){'PREVIEW'}else{''})" 'Recycle Bin on C:'
         return $true
     } catch {
         Register-CleanupError -Path 'Recycle Bin' -Category 'Recycle Bin' -Message $_.Exception.Message
@@ -1652,7 +1724,22 @@ function Clear-AggressiveContents {
         Register-TargetStatus -Path $Path -Category $Category -Reason 'not found' -Detail 'Target directory does not exist at its resolved location'
         return 0
     }
-    if (Measure-AndClear -Path $Path -Category $Category) { return 1 }
+    $beforeBytes = $script:BytesFreed
+    if (Measure-AndClear -Path $Path -Category $Category) {
+        # Success must be explicit in both phases: record the cleaned status so
+        # the target never silently disappears from the report. ('cleaned' is a
+        # Detail, not a Reason: Register-TargetStatus Reasons are the skip set.)
+        $clearedBytes = [long]($script:BytesFreed - $beforeBytes)
+        Add-CleanupRecord -Path $Path -Category $Category -Bytes $clearedBytes -Detail 'cleaned'
+        return 1
+    }
+    # Directory exists but nothing was cleared (empty, all excluded, or locked):
+    # register deferred instead of dropping from the report.
+    if (-not (Test-Path -LiteralPath $Path -PathType Container)) {
+        Register-TargetStatus -Path $Path -Category $Category -Reason 'not found' -Detail 'Target directory no longer exists'
+    } else {
+        Register-TargetStatus -Path $Path -Category $Category -Reason 'deferred' -Detail 'Target directory exists but nothing was cleared (empty, excluded, or locked)'
+    }
     return 0
 }
 
@@ -1861,8 +1948,12 @@ function Clear-OmnirouteCallLogs {
         Register-TargetStatus -Path $Root -Category $Category -Reason 'not found' -Detail 'call_logs directory does not exist at its resolved location'
         return 0
     }
-    $dateDirs = @(Get-ChildItem -LiteralPath $Root -Directory -Force -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -match '^\d{4}-\d{2}-\d{2}$' -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) })
+    try { $dateDirs = @(Get-ChildItem -LiteralPath $Root -Directory -Force -ErrorAction Stop |
+        Where-Object { $_.Name -match '^\d{4}-\d{2}-\d{2}$' -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) }) }
+    catch {
+        Register-TargetStatus -Path $Root -Category $Category -Reason 'deferred' -Detail "Cannot enumerate call_logs date directories: $($_.Exception.Message)"
+        return 0
+    }
     if ($dateDirs.Count -eq 0) {
         Register-TargetStatus -Path $Root -Category $Category -Reason 'not found' -Detail 'No date-named log directories under call_logs'
         return 0
@@ -1872,7 +1963,12 @@ function Clear-OmnirouteCallLogs {
     # Compare every file to a running maximum independent of enumeration order.
     $newestFile = $null
     foreach ($d in $dateDirs) {
-        foreach ($f in @(Get-ChildItem -LiteralPath $d.FullName -File -Force -ErrorAction SilentlyContinue)) {
+        try { $dirFiles = @(Get-ChildItem -LiteralPath $d.FullName -File -Force -ErrorAction Stop) }
+        catch {
+            Register-TargetStatus -Path $d.FullName -Category $Category -Reason 'deferred' -Detail "Cannot enumerate date directory: $($_.Exception.Message)"
+            continue
+        }
+        foreach ($f in $dirFiles) {
             if (-not $newestFile -or $f.LastWriteTime -gt $newestFile.LastWriteTime) { $newestFile = $f }
         }
     }
@@ -2088,11 +2184,9 @@ function Get-AggressiveTargetsPotential {
         foreach ($d in $orDateDirs) {
             $files = @(Get-ChildItem -LiteralPath $d.FullName -File -Force -ErrorAction SilentlyContinue)
             if ($files.Count -eq 0) { continue }
-            $hasLive = @($files | Where-Object { $_.LastWriteTime -ge $cutoff }).Count -gt 0
-            $holdsNewest = $false
-            if ($newestMirror) { $holdsNewest = @($files | Where-Object { $_.FullName -eq $newestMirror.FullName }).Count -gt 0 }
-            if ($hasLive -and -not $holdsNewest) { continue }
-            # Measure exactly what the deleter frees: aged files (newest retained).
+            # Mirror the deleter's retained-directory branch: a directory holding
+            # live files (or the newest log) still sheds its aged files, so sum
+            # aged files here instead of contributing zero.
             $sum = 0L
             foreach ($f in $files) {
                 if ($f.LastWriteTime -ge $cutoff) { continue }
@@ -2193,6 +2287,12 @@ function Invoke-CleanupRun {
             }
              'App Caches' { $null = Clear-AppCaches }
              'Dev Caches' { $null = Clear-DevCaches }
+             # Scoop/Rust/Go/Bun are owned by the Dev Caches app definitions; route
+             # each named task to the same owner instead of the default no-arm branch.
+             'Scoop Cache' { $null = Clear-DevCaches }
+             'Rust Cargo Cache' { $null = Clear-DevCaches }
+             'Go Module Cache' { $null = Clear-DevCaches }
+             'Bun Cache' { $null = Clear-DevCaches }
              'AI Agent Caches' { $null = Clear-AIAgentCaches }
              'Game Caches' { $null = Clear-GameCaches }
              'Browser Automation Caches' { $null = Clear-BrowserAutomationCaches }
@@ -2409,13 +2509,16 @@ function Invoke-CleanupRun {
                     $app = $script:OrphanRulePaths[$row.Path]
                     if (-not $row.Finding.EvidenceRule -or -not $app -or -not (Test-OrphanEvidence -App $app).Eligible) { throw 'No evidence: orphan rule no longer passes.' }
                 }
-                $current = [Bakunawa.Scanner]::Inspect($row.Path, [string[]]@(Get-CoreExcludedPaths))
+                # Use the exclusion scope recorded at planning time (Downloads)
+                # when present; fall back to core exclusions fail-closed.
+                $rowExclusions = if ($row.PSObject.Properties['Exclusions'] -and $null -ne $row.Exclusions -and @($row.Exclusions).Count -gt 0) { [string[]]@($row.Exclusions) } else { [string[]]@(Get-CoreExcludedPaths) }
+                $current = [Bakunawa.Scanner]::Inspect($row.Path, $rowExclusions)
                 if (Test-CandidateChanged -Before $row.Measurement -After $current) { throw 'Changed since scan; rescan required.' }
                 foreach ($app in $script:DefinitionPaths) {
                     if (-not $app.Process -or -not (Test-AnyProcessRunning -RunningProcesses $runningNow -Names @($app.Process))) { continue }
                     if ([Bakunawa.Scanner]::Within($row.Path, $app.Path) -or [Bakunawa.Scanner]::Within($app.Path, $row.Path)) { throw "In use: $($app.Name)" }
                 }
-                $row.ActedBytes = Remove-ItemSafely -Path $row.Path -Reason $row.Category -Tier $row.Tier -DetectorName $row.Detector
+                $row.ActedBytes = Remove-ItemSafely -Path $row.Path -Reason $row.Category -Tier $row.Tier -DetectorName $row.Detector -Exclusions $rowExclusions
                 $row.Status = 'Acted'
             } catch {
                 $row.ActedBytes = $script:PartialActedBytes
@@ -2476,7 +2579,7 @@ function Invoke-CleanupRun {
         ScanReport = $script:LastScanReport
         DurationSec = [math]::Round($runStopwatch.Elapsed.TotalSeconds, 1)
     }
-    } finally { $script:Planning = $false; $script:ActiveCategory = $null; $script:CurrentOrphan = $null; $script:PendingActions = @(); $script:PendingServices = @() }
+    } finally { $script:Planning = $false; $script:IsPreview = $true; $script:ActiveCategory = $null; $script:CurrentOrphan = $null; $script:PendingActions = @(); $script:PendingServices = @() }
 }
 
 function Clear-DefinitionCaches {

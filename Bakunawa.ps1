@@ -15,7 +15,8 @@ param(
     [switch]$ForceAdmin,
     [switch]$NoAnimations,
     [string[]]$ScanRoot,
-    [string]$ReportPath
+    [string]$ReportPath,
+    [string]$AckFile
 )
 
 Set-Variable -Name ErrorActionPreference -Value 'Continue' -Scope Script
@@ -37,6 +38,7 @@ function Test-LegacyConsole {
     if (-not $self -or -not $self.ParentProcessId) { return $false }
     $parent = Get-CimInstance Win32_Process -Filter "ProcessId=$($self.ParentProcessId)" -ErrorAction SilentlyContinue
     if (-not $parent) { return $false }
+    if ($parent.Name -in @('WindowsTerminal.exe','OpenConsole.exe','Code.exe')) { return $false }
     return ($parent.Name -eq 'conhost.exe')
 }
 
@@ -64,9 +66,13 @@ function Restart-ModernTerminal {
     # under C:\Program Files\WindowsApps: launching that payload directly starts
     # no terminal and no child, so elevation would silently do nothing.
     $entry = if ($PSCommandPath) { $PSCommandPath } else { Join-Path $PSScriptRoot 'Bakunawa.ps1' }
+    # The child acknowledges the launch by creating $ack, but only after it has
+    # resolved the mode and prepared the session (see AckFile in the main flow):
+    # an early ack would report success for a child that then dies during startup.
+    $ack = Join-Path ([IO.Path]::GetTempPath()) ('bakunawa-elevated-{0}.txt' -f $PID)
     # ForceAdmin breaks the relaunch loop: the child is already elevated by -Verb RunAs,
     # so it must not try to detect the console or elevate again.
-    $forward = @{ Mode = $SelectedMode; ForceAdmin = $true }
+    $forward = @{ Mode = $SelectedMode; ForceAdmin = $true; AckFile = $ack }
     # Forward SkipBootstrap so the elevated child does not re-run bootstrap.
     foreach ($name in @('NoAnimations','VerboseScan','NoPause','SkipBootstrap')) {
         if (Get-Variable -Name $name -ValueOnly) { $forward[$name] = $true }
@@ -76,11 +82,10 @@ function Restart-ModernTerminal {
         if ($value) { $forward[$name] = $value }
     }
     $data = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([Management.Automation.PSSerializer]::Serialize($forward)))
-    # The child acknowledges the launch by creating $ack. wt.exe is a GUI app and
-    # can die without an exception, which would leave the user staring at a
-    # vanished console with no fallback triggered.
-    $ack = Join-Path ([IO.Path]::GetTempPath()) ('bakunawa-elevated-{0}.txt' -f $PID)
-    $body = '$ack = ''{0}''; try {{ Set-Content -LiteralPath $ack -Value ''ok'' -ErrorAction Stop }} catch {{}}; $forward = [Management.Automation.PSSerializer]::Deserialize([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(''{1}''))); & ''{2}'' @forward' -f $ack.Replace("'", "''"), $data, $entry.Replace("'", "''")
+    # wt.exe is a GUI app and can die without an exception, which would leave the
+    # user staring at a vanished console; the late ack in the child lets the
+    # parent tell a started child apart from one that died during startup.
+    $body = '$forward = [Management.Automation.PSSerializer]::Deserialize([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(''{0}''))); & ''{1}'' @forward' -f $data, $entry.Replace("'", "''")
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($body))
     $cmd = "-NoProfile -ExecutionPolicy Bypass -EncodedCommand $encoded"
     $script:ModernLaunchTried = $true
@@ -101,6 +106,7 @@ function Restart-ModernTerminal {
             return $true
         }
         Write-Host 'Windows Terminal did not take over the session.' -ForegroundColor Yellow
+        $script:ModernLaunchUnconfirmed = $true
     }
     Remove-Item -LiteralPath $ack -Force -ErrorAction SilentlyContinue
     return $false
@@ -162,6 +168,9 @@ if (-not $SkipBootstrap) {
     # Modern Terminal relaunch: detect legacy conhost and relaunch via wt.exe
     if ((Test-LegacyConsole) -and -not $ForceAdmin) {
         if (Restart-ModernTerminal -SelectedMode $Mode) { exit 0 }
+        # Launched but never acknowledged: the child died during startup. Do not
+        # report success (or silently continue here) as if a session had started.
+        if ($script:ModernLaunchUnconfirmed) { exit 1 }
     }
 
     # Admin check for modes that require it (Menu requires admin for cleanup actions)
@@ -188,6 +197,11 @@ try {
     Write-Host $_.Exception.Message -ForegroundColor Red
     exit 1
 }
+
+# Relaunched-child acknowledgement: written only now that mode resolution and
+# session preparation have succeeded, so the parent's exit 0 means a real run
+# started. Only the modern-terminal relaunch sets AckFile.
+if ($AckFile) { try { Set-Content -LiteralPath $AckFile -Value 'ok' -ErrorAction Stop } catch {} }
 
 Invoke-BakunawaMode -Mode $Mode -ReportPath $ReportPath
 

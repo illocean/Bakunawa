@@ -13,12 +13,13 @@ function Get-ScanDriveRoots {
 # of twice (once by the launcher, once by the run).
 function Set-CleanupSessionScope {
     [CmdletBinding()]
-    param([hashtable]$Config, [string[]]$ScanRoot, [string[]]$ExtraExcludePath, [switch]$VerboseScan)
+    param([hashtable]$Config, [string[]]$ScanRoot, [string[]]$ExtraExcludePath, [switch]$VerboseScan, [switch]$Aggressive)
     $script:SessionScope = @{
-        Config          = $Config
-        ScanRoot        = $ScanRoot
+        Config           = $Config
+        ScanRoot         = $ScanRoot
         ExtraExcludePath = $ExtraExcludePath
-        VerboseScan     = [bool]$VerboseScan
+        VerboseScan      = [bool]$VerboseScan
+        IsAggressive     = [bool]$Aggressive
     }
 }
 
@@ -26,6 +27,14 @@ function Initialize-CleanupState {
     [CmdletBinding()]
     param([hashtable]$Config, [string[]]$ScanRoot, [string[]]$ExtraExcludePath,
         [switch]$VerboseScan, [switch]$Aggressive, [string]$ModeName)
+    # Reset stale state every run: a previous session's roots/exclusions must
+    # never leak into a later initialization that passes none.
+    $script:ScanRoots = $null
+    $script:ExtraExcludePaths = $null
+    # IsPreview/Planning are deliberately NOT forced here: Invoke-CleanupRun owns
+    # them (planning pass sets both, its finally restores IsPreview=$true and
+    # Planning=$false). Forcing them here would break direct Clear-* calls, which
+    # rely on the caller-set preview flag.
     $script:VerboseScan = if ($PSBoundParameters.ContainsKey('VerboseScan')) { [bool]$VerboseScan }
         elseif ($script:SessionScope) { [bool]$script:SessionScope.VerboseScan }
         else { $false }
@@ -384,9 +393,11 @@ function Clear-ReviewedOrphans {
         }
         if ($finding.Category -eq 'Broken shortcut' -and -not (Test-BrokenLocalShortcut $target)) { throw "Shortcut target is no longer confirmed missing: $target" }
         # Quarantine was removed: reviewed candidates are deleted permanently. The Inspect
-        # above already revalidated size, mtime and file count against the scan.
-        if ($Preview) { return $finding }
-        Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction Stop
+        # above already revalidated size, mtime and file count against the scan
+        # (exact equality, kept as an added check before the safe delete). Preview
+        # validates every target instead of returning after the first one.
+        if ($Preview) { $finding; continue }
+        $null = Remove-ItemSafely -Path $target -Reason $finding.Category -Preview:$Preview
         if (Test-Path -LiteralPath $target) { throw "Target remains after removal: $target" }
         $finding
     }

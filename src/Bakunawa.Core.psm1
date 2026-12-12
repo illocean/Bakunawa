@@ -59,7 +59,7 @@ function Get-DirectorySizeEstimate {
     [CmdletBinding()]
     param([string]$Path)
     if (-not [Bakunawa.Scanner]::IsAllowedPath($Path) -or -not (Test-Path -LiteralPath $Path -PathType Container)) {
-        return [PSCustomObject]@{ Path = $Path; Bytes = 0; FileCount = 0; IsEstimate = $false }
+        return [PSCustomObject]@{ Path = $Path; Bytes = 0; FileCount = 0; IsEstimate = $true }
     }
     $resolved = [IO.Path]::GetFullPath($Path).TrimEnd('\')
     $result = [PSCustomObject]@{ Path = $Path; Bytes = [long]0; Files = [long]0; Complete = $false }
@@ -105,8 +105,16 @@ function Resolve-RealPath {
                 return if ($resolved) { $resolved } else { $full }
             }
         }
-    } catch {}
+    } catch { Register-SkippedItem -Reason 'unresolvable protected folder' -Target $full -Category 'Exclusion' }
     return $full
+}
+
+function Resolve-ExclusionPath {
+    param([string]$Path)
+    $r = Resolve-RealPath $Path
+    if ($r) { return $r }
+    # Fail-closed: an unresolvable protected folder stays excluded by its literal path.
+    return Resolve-FullPath $Path
 }
 
 function Get-EnvPath {
@@ -207,35 +215,35 @@ function Get-ExcludedPaths {
     
     # User profile standard folders (hard exclusion)
     foreach ($folder in $standardFolders) {
-        $r = Resolve-RealPath (Join-EnvPath 'USERPROFILE' $folder)
+        $r = Resolve-ExclusionPath (Join-EnvPath 'USERPROFILE' $folder)
         if ($r) { [void]$set.Add($r) }
     }
     
     # OneDrive personal (all five redirectable folders)
     foreach ($folder in $standardFolders) {
-        $r = Resolve-RealPath (Join-EnvPath 'OneDrive' $folder)
+        $r = Resolve-ExclusionPath (Join-EnvPath 'OneDrive' $folder)
         if ($r) { [void]$set.Add($r) }
     }
     
     # OneDrive Business (if present)
     foreach ($folder in $standardFolders) {
-        $r = Resolve-RealPath (Join-EnvPath 'OneDriveCommercial' $folder)
+        $r = Resolve-ExclusionPath (Join-EnvPath 'OneDriveCommercial' $folder)
         if ($r) { [void]$set.Add($r) }
     }
     
     # WinGet packages (user-managed)
-    $r = Resolve-RealPath (Join-EnvPath 'LOCALAPPDATA' 'Packages')
+    $r = Resolve-ExclusionPath (Join-EnvPath 'LOCALAPPDATA' 'Packages')
     if ($r) { [void]$set.Add($r) }
 
     # OmniRoute's working source checkout under Temp is live session state, not a
     # cache: the exclusion keeps the generic temp sweep from taking it with the
     # surrounding directory.
-    $r = Resolve-RealPath (Join-EnvPath 'LOCALAPPDATA' 'Temp' 'opencode' 'OmniRoute')
+    $r = Resolve-ExclusionPath (Join-EnvPath 'LOCALAPPDATA' 'Temp' 'opencode' 'OmniRoute')
     if ($r) { [void]$set.Add($r) }
     
     # User-provided extra exclusions
     foreach ($c in $ExtraExcludePath) {
-        $r = Resolve-RealPath $c
+        $r = Resolve-ExclusionPath $c
         if ($r) { [void]$set.Add($r) }
     }
     return ,$set
@@ -352,6 +360,9 @@ function Get-InstalledApplicationNames {
     }
 
     $appNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    # Only a complete enumeration may populate the cache; a partial non-strict read
+    # is returned to the caller but must not masquerade as the full installed set.
+    $complete = $true
 
     foreach ($keyPath in $UninstallKeys) {
         try {
@@ -388,6 +399,7 @@ function Get-InstalledApplicationNames {
                 catch {
                     if ($Strict) { throw }
                     # Skip individual key read errors; continue scanning
+                    $complete = $false
                     continue
                 }
             }
@@ -395,13 +407,14 @@ function Get-InstalledApplicationNames {
         catch {
             if ($Strict) { throw }
             # Skip entire registry hive read errors; continue to next key
+            $complete = $false
             continue
         }
     }
 
-    # Convert to sorted array and cache
+    # Convert to sorted array; cache only a complete enumeration (see $complete above)
     $result = @($appNames | Sort-Object)
-    $script:InstalledAppNames = $result
+    if ($complete) { $script:InstalledAppNames = $result }
 
     return $result
 }
@@ -425,10 +438,13 @@ function Initialize-CoreSafetyState {
     
     $custom = @($ExtraExcludePath)
     if ($Config -and $Config.exclusions) { $custom += @($Config.exclusions.userCustomExclusions) }
+    # Legacy alias (see Bootstrap): configs predating exclusions.userCustomExclusions may carry extraExcludePaths.
+    if ($Config -and $Config.extraExcludePaths) { $custom += @($Config.extraExcludePaths) }
+    # Reset before building exclusions so skipped items from resolution stay visible.
+    $script:SkippedItems = @()
     $script:ExcludedPaths = Get-ExcludedPaths -ExtraExcludePath $custom
     $script:CoreSafetyInitializedAt = [DateTime]::UtcNow
     $script:RunningProcesses = Get-RunningProcessNames
-    $script:SkippedItems = @()
 
     # Quarantine was removed: every delete is final and immediately reclaims disk space.
     # The warning follows the mode: telling a read-only scan that deletes are
@@ -493,8 +509,11 @@ function Get-HealthScore {
     $oldestCacheDays = 0
     foreach ($br in $browserRoots) {
         if ([Bakunawa.Scanner]::IsAllowedPath($br) -and (Test-Path -LiteralPath $br)) {
-            $age = ((Get-Date) - (Get-Item $br -EA SilentlyContinue).LastWriteTime).TotalDays
-            if ($age -gt $oldestCacheDays) { $oldestCacheDays = [int]$age }
+            $item = Get-Item -LiteralPath $br -EA SilentlyContinue
+            if ($item) {
+                $age = ((Get-Date) - $item.LastWriteTime).TotalDays
+                if ($age -gt $oldestCacheDays) { $oldestCacheDays = [int]$age }
+            }
         }
     }
     $browserScore = if ($oldestCacheDays -lt 7) { 20 } elseif ($oldestCacheDays -lt 30) { 14 } elseif ($oldestCacheDays -lt 90) { 8 } else { 0 }

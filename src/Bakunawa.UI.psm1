@@ -418,9 +418,21 @@ foreach (`$m in @('Core','Config','Cleanup','UI')) {
     Import-Module (Join-Path '$dir' "Bakunawa.`$m.psm1") -Force -WarningAction SilentlyContinue
 }
 `$cfgPath = Join-Path `$env:APPDATA 'Bakunawa\config.json'
-try { Initialize-ConfigModule -ConfigPath `$cfgPath } catch { }
-try { Initialize-CleanupState -Config (Get-UserConfig -ConfigPath `$cfgPath) } catch { }
-`$items = @(Get-CleanupPotential -Mode 'Standard')
+`$measureError = `$null
+try { Initialize-ConfigModule -ConfigPath `$cfgPath } catch { `$measureError = `$_.Exception.Message }
+try { Initialize-CleanupState -Config (Get-UserConfig -ConfigPath `$cfgPath) } catch { if (-not `$measureError) { `$measureError = `$_.Exception.Message } }
+# A failed init must surface as 'not measured', never as a 0 B total measured
+# against a different (uninitialized) root set. Omitting Bytes is the signal:\
+# Update-ReclaimableTotal treats a result without Bytes as failed.
+if (`$measureError) {
+    [PSCustomObject]@{ Error = `$measureError; Measured = `$false }
+    return
+}
+try { `$items = @(Get-CleanupPotential -Mode 'Standard') } catch { `$measureError = `$_.Exception.Message }
+if (`$measureError -or -not `$items.Count) {
+    [PSCustomObject]@{ Error = `$measureError; Measured = `$false }
+    return
+}
 # Count only categories a Standard run would clean: disabled tasks
 # (taskCategories.*.enabled = false) would inflate the menu's estimate.
 `$cfg = `$null

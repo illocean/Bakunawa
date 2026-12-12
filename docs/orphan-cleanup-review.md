@@ -49,6 +49,7 @@ Implemented changes:
 - Category reports distinguish identified, acted-on and unacted-on bytes, reasons, and unknown-size paths. Partial direct-deletion failures are remeasured where possible. Quarantined bytes remain separate from freed bytes.
 - Game and browser-automation categories consume app definitions; Roblox and Playwright fixtures exercise those real entries. Game definitions containing application configuration/state were excluded from the newly activated definition path.
 - Aggressive uses the same tasks as Standard, with only `scanSettings.aggressiveMinAgeDays` differing (default 14 versus 30). Module switches are explicit. Profiles now contain only supported fields, documented in `profiles/README.md`.
+  (Superseded: Aggressive now also adds Package Maintenance and Aggressive Targets — see README.)
 - Unused WSL/path helpers, the unused orphan-removal bypass wrapper, and root `Bakunawa.json` were removed. Both report-export callers preserve existing files. PowerShell files retain UTF-8 BOMs.
 
 ## Baseline validation

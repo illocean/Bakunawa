@@ -216,6 +216,13 @@ function Test-ConfigSchema {
         if ($null -ne $Config.scanSettings.roots -and $Config.scanSettings.roots -isnot [array]) {
             $errors += 'scanSettings.roots must be an array'
         }
+        if ($Config.scanSettings.roots -is [array]) {
+            foreach ($root in $Config.scanSettings.roots) {
+                if ($root -is [string] -and -not [string]::IsNullOrWhiteSpace($root) -and $root -notmatch '^[Cc]:\\') {
+                    $errors += "scanSettings.roots entry must be a C:\ path: $root"
+                }
+            }
+        }
         if ($null -ne $Config.scanSettings.aggressiveMinAgeDays -and
             (-not [int]::TryParse([string]$Config.scanSettings.aggressiveMinAgeDays, [ref]$age) -or $age -lt 1 -or $age -gt 3650)) {
             $errors += 'scanSettings.aggressiveMinAgeDays must be between 1 and 3650'
@@ -282,6 +289,14 @@ function Get-UserConfig {
         # merged result: a partial user override that is missing keys must not be thrown
         # out — the defaults fill the gaps and the merged object is what runs.
         $merged = Merge-ConfigWithDefaults $config $script:DefaultConfig
+        # Drop non-C: roots up front (warn + drop, mirroring the scanner) so one stale
+        # root cannot discard the whole config -- including its exclusions -- via the
+        # defaults fallback below. Test-ConfigSchema still reports such roots directly.
+        if ($merged.scanSettings -and $merged.scanSettings.roots -is [array]) {
+            $badRoots = @($merged.scanSettings.roots | Where-Object { $_ -is [string] -and -not [string]::IsNullOrWhiteSpace($_) -and $_ -notmatch '^[Cc]:\\' })
+            foreach ($badRoot in $badRoots) { Write-Warning "Dropping scanSettings.roots entry outside the C: boundary: $badRoot" }
+            if ($badRoots.Count) { $merged.scanSettings.roots = @($merged.scanSettings.roots | Where-Object { $_ -notin $badRoots }) }
+        }
         $validation = Test-ConfigSchema $merged
         if (-not $validation.IsValid) {
             # Should not happen: defaults are schema-complete. If it does, fall back to defaults.

@@ -432,3 +432,127 @@ Describe 'A task is measured exactly once' {
         $p.Status | Should -Be 'ok' -Because 'a task without a measurement arm used to report zero bytes as if nothing were there'
     }
 }
+
+Describe 'Audit coverage targets are wired narrowly' {
+
+    It 'adds the VS Express installer leftovers as a single entry-mode root sweep' {
+        $def = @(Get-AllAppDefinitions | Where-Object { $_.Name -eq 'VS Express installer leftovers (drive root)' })
+        $def.Count | Should -Be 1
+        $def[0].Category | Should -Be 'App Caches'
+        $def[0].Process | Should -BeNullOrEmpty
+        $def[0].Mode | Should -Be 'entry' -Because 'contents mode would clear the whole drive root'
+        $def[0].EntryType | Should -Be 'file'
+        $def[0].Env | Should -Be 'SystemDrive'
+        [IO.Path]::GetFullPath($def[0].Path) | Should -Be 'C:\' -Because 'SystemDrive "." must resolve to the drive root, not a nested directory'
+        $def[0].EntryPatterns | Should -Contain 'VS_EXPBSLN_*.CAB'
+        $def[0].EntryPatterns | Should -Contain 'VS_EXPBSLN_*.MSI'
+        $def[0].MinAgeDays | Should -Be 30
+        $def[0].KeepLatest | Should -Be 0
+    }
+
+    It 'keeps the VS Express root sweep to CAB/MSI files only' {
+        $def = @(Get-AllAppDefinitions | Where-Object { $_.Name -eq 'VS Express installer leftovers (drive root)' })
+        $def[0].EntryPatterns | Should -Not -Contain '*'
+    }
+
+    It 'adds Crashpad locations to Edge and Brave profiles' {
+        $edge = @(Get-AllAppDefinitions | Where-Object { $_.Name -eq 'Edge' })
+        @($edge | Where-Object { $_.Path -match 'Crashpad$' }) | Should -Not -BeNullOrEmpty
+
+        $brave = @(Get-AllAppDefinitions | Where-Object { $_.Name -eq 'Brave' })
+        @($brave | Where-Object { $_.Path -match 'Crashpad$' }) | Should -Not -BeNullOrEmpty
+    }
+
+    It 'keeps OpenChamber leaf names to its disposable cache contract' {
+        $def = @(Get-AllAppDefinitions | Where-Object { $_.Name -eq 'OpenChamber' })
+        $paths = @($def | ForEach-Object { Split-Path -Leaf $_.Path })
+        $paths | Should -Not -BeNullOrEmpty
+        foreach ($leaf in $paths) {
+            $leaf | Should -BeIn @('Cache', 'Code Cache', 'GPUCache', 'DawnGraphiteCache',
+                                  'DawnWebGPUCache', 'logs') -Because "Adding a new leaf would violate the shipped allowlist"
+        }
+    }
+
+    It 'adds Spotify component caches under LOCALAPPDATA' {
+        $def = @(Get-AllAppDefinitions | Where-Object { $_.Name -eq 'Spotify' })
+        @($def | Where-Object { $_.Path -match 'Spotify[\\/]component_crx_cache$' }) | Should -Not -BeNullOrEmpty
+        @($def | Where-Object { $_.Path -match 'Spotify[\\/]Browser[\\/]Cache$' }) | Should -Not -BeNullOrEmpty
+    }
+
+    It 'adds hermes-pnpm-cache' {
+        $def = @(Get-AllAppDefinitions | Where-Object { $_.Name -eq 'hermes-pnpm-cache' })
+        $def.Count | Should -Be 1
+        $def[0].Category | Should -Be 'Dev Caches'
+        @($def | Where-Object { $_.Path -match 'hermes[\\/]cache[\\/]pnpm$' }) | Should -Not -BeNullOrEmpty
+    }
+
+    It 'adds an entry-mode .tmp* uv cache location with a one-day age gate' {
+        $def = @(Get-AllAppDefinitions | Where-Object { $_.Name -eq 'uv-cache' })
+        $entry = @($def | Where-Object { $_.Mode -eq 'entry' -and $_.EntryPatterns -contains '.tmp*' })
+        $entry.Count | Should -Be 1
+        $entry[0].EntryType | Should -Be 'directory'
+        $entry[0].MinAgeDays | Should -Be 1
+        @($def | Where-Object { $_.Mode -ne 'entry' }) |
+            Should -Not -BeNullOrEmpty -Because 'the whole uv cache must still be cleared'
+    }
+
+    It 'keeps hermes-tool-versions keepLatest only for the named tool prefixes' {
+        $def = @(Get-AllAppDefinitions | Where-Object { $_.Name -eq 'hermes-tool-versions' })
+        $def.Count | Should -Be 5 -Because 'one entry arm per tool prefix, no fallbacks'
+        $def[0].Category | Should -Be 'Dev Caches'
+        $def[0].Process | Should -BeNullOrEmpty
+
+        foreach ($pattern in @('chromium-*', 'node-*', 'python-*', 'npm-*', 'uv-*')) {
+            $arm = @($def | Where-Object { $_.EntryPatterns -contains $pattern })
+            $arm.Count | Should -Be 1 -Because "keepLatest arm for $pattern"
+            $arm[0].KeepLatest | Should -Be 1 -Because "keepLatest retained for $pattern"
+            $arm[0].EntryType | Should -Be 'directory'
+            $arm[0].Mode | Should -Be 'entry'
+            $arm[0].MinAgeDays | Should -Be 0 -Because 'the default scan age applies; pinning it would leak stale tools'
+        }
+
+        foreach ($excluded in @('cua-driver-*', 'agent-browser-*', 'ffmpeg-*', 'pnpm-*', 'ripgrep-*')) {
+            @($def | Where-Object { $_.EntryPatterns -contains $excluded }) |
+                Should -BeNullOrEmpty -Because "$excluded must not be swept; keepLatest would drop unrelated toolchains"
+        }
+        @($def | Where-Object { $_.KeepTargetOf }) | Should -BeNullOrEmpty
+    }
+}
+
+Describe 'VS Express root sweep: transient entry clearing on a fixture' {
+
+    BeforeEach {
+        $script:root = Join-Path $TestDrive ("vsroot_$([guid]::NewGuid().ToString('N'))")
+        New-FixtureDir $script:root | Out-Null
+        $script:cab = New-FixtureFile (Join-Path $script:root 'VS_EXPBSLN_x64_enu.CAB') 4096
+        $script:msi = New-FixtureFile (Join-Path $script:root 'VS_EXPBSLN_x64_enu.MSI') 8192
+        $script:keep = New-FixtureFile (Join-Path $script:root 'keep.txt') 512
+        (Get-Item -LiteralPath $script:cab).LastWriteTime = (Get-Date).AddDays(-40)
+        (Get-Item -LiteralPath $script:keep).LastWriteTime = (Get-Date).AddDays(-40)
+        Reset-CleanupState
+        & (Get-Module Bakunawa.Core) { $script:SkippedItems = @() }
+    }
+
+    It 'removes aged CAB/MSI entries and leaves fresh MSI, unrelated files and the container' {
+        Enable-RealDeletion
+
+        $removed = Clear-TransientEntries -Directory $script:root `
+            -Patterns @('VS_EXPBSLN_*.CAB', 'VS_EXPBSLN_*.MSI') -EntryType 'file' -MinAgeDays 30
+
+        $removed | Should -Be 1
+        Test-Path -LiteralPath $script:cab | Should -Be $false -Because 'an aged installer stub is stale'
+        Test-Path -LiteralPath $script:msi | Should -Be $true -Because 'a recent install stub must survive'
+        Test-Path -LiteralPath $script:keep | Should -Be $true -Because 'only the VS_EXPBSLN patterns are swept'
+        Test-Path -LiteralPath $script:root -PathType Container | Should -Be $true -Because 'the drive root container is never removed'
+    }
+
+    It 'keeps the same entries in preview mode' {
+        $null = Clear-TransientEntries -Directory $script:root `
+            -Patterns @('VS_EXPBSLN_*.CAB', 'VS_EXPBSLN_*.MSI') -EntryType 'file' -MinAgeDays 30
+
+        Test-Path -LiteralPath $script:cab | Should -Be $true -Because 'Preview is the only dry run'
+        Test-Path -LiteralPath $script:msi | Should -Be $true
+        Test-Path -LiteralPath $script:keep | Should -Be $true
+        Test-Path -LiteralPath $script:root -PathType Container | Should -Be $true
+    }
+}

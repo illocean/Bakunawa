@@ -31,6 +31,7 @@
       { "env": "LOCALAPPDATA", "path": "Microsoft/Edge/User Data/{profile}/DawnCache" },
       { "env": "LOCALAPPDATA", "path": "Microsoft/Edge/User Data/{profile}/ShaderCache" },
       { "env": "LOCALAPPDATA", "path": "Microsoft/Edge/User Data/{profile}/GrShaderCache" },
+      { "env": "LOCALAPPDATA", "path": "Microsoft/Edge/User Data/{profile}/Crashpad" },
       { "env": "LOCALAPPDATA", "path": "Microsoft/Edge/User Data/{profile}/Service Worker/CacheStorage" },
       { "env": "LOCALAPPDATA", "path": "Microsoft/Edge/User Data/{profile}/blob_storage" }
     ]
@@ -48,7 +49,8 @@
       { "env": "LOCALAPPDATA", "path": "BraveSoftware/Brave-Browser/User Data/{profile}/ShaderCache" },
       { "env": "LOCALAPPDATA", "path": "BraveSoftware/Brave-Browser/User Data/{profile}/blob_storage" },
       { "env": "LOCALAPPDATA", "path": "BraveSoftware/Brave-Browser/User Data/{profile}/Service Worker/CacheStorage" },
-      { "env": "LOCALAPPDATA", "path": "BraveSoftware/Brave-Browser/User Data/{profile}/adblock_cache" }
+      { "env": "LOCALAPPDATA", "path": "BraveSoftware/Brave-Browser/User Data/{profile}/adblock_cache" },
+      { "env": "LOCALAPPDATA", "path": "BraveSoftware/Brave-Browser/User Data/{profile}/Crashpad" }
     ]
   },
   {

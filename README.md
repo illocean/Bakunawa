@@ -147,7 +147,7 @@ Optional scan settings in that configuration:
 "scanSettings": {
   "roots": ["C:\\"],
   "minAgeDays": 30,
-  "aggressiveMinAgeDays": 14
+  "aggressiveMinAgeDays": 2
 }
 ```
 An empty `roots` array selects C:\. `-ScanRoot` overrides configured roots but cannot expand the C: boundary. Remove other drives from older saved root lists before scanning. Custom exclusions belong in `exclusions.userCustomExclusions` or the `-ExtraExcludePath` argument.
@@ -158,7 +158,7 @@ Invoke-Pester -Path .\tests -Output Detailed
 ```
 The tests use temporary fixtures for deletion, preview immutability, and junction handling. No live drive cleanup is needed to run them.
 ## Evidence, coverage and run totals
-See [the app-definition evidence schema](app-definitions/README.md) and [profile precedence](profiles/README.md). An explicitly supplied `-Mode` wins. Aggressive lowers the orphan age threshold (`scanSettings.aggressiveMinAgeDays`) and adds three Windows maintenance tasks on top of the Standard set: Prefetch, the font cache (event logs are retained), and DISM component-store cleanup. DISM is disabled by default because it can run for many minutes; enable the `DISM` task in `%APPDATA%\Bakunawa\config.json` to include it. Preview always plans Standard candidates and never runs these extras.
+See [the app-definition evidence schema](app-definitions/README.md) and [profile precedence](profiles/README.md). An explicitly supplied `-Mode` wins. Aggressive lowers the orphan age threshold (`scanSettings.aggressiveMinAgeDays`, default 2) and adds five Aggressive-only tasks on top of the Standard set: Prefetch, DISM component-store cleanup, the font cache (under `Event Logs + Font Cache`; event logs are retained), Package Maintenance, and Aggressive Targets. DISM is disabled by default because it can run for many minutes; enable the `DISM` task in `%APPDATA%\Bakunawa\config.json` to include it. Preview always plans Standard candidates and never runs these extras.
 Scan and Preview stay unelevated. Every encountered denied or skipped path is reported with its reason; any skipped path makes discovery incomplete. JSON reports include `Status`, `IsComplete`, `RootsVisited`, `RootsSkipped`, `Coverage`, and `Issues`. Descendants of an inaccessible boundary cannot be enumerated and are not claimed as visited. Preview under different privileges can identify less than elevated Standard.
 Preview and Standard first build the same candidate list under identical privileges and filesystem state. Standard then revalidates each candidate and processes it. Changed candidates, newly running owners, and protected locations are skipped. A failed action is reported rather than counted as success.
 Run results expose `Candidates`, per-path `Outcomes`, and `CategoryReport`: identified bytes, acted-on bytes, unacted-on bytes by reason, and unknown-size path counts. Unknown sizes are never represented as measured zero. If a failed action cannot be remeasured, its acted-on and unacted-on category totals are unknown, `UnknownOutcomePaths` records the uncertainty, and confirmed byte totals are lower bounds. Preview has zero acted-on bytes. Every acted-on byte is permanently deleted and counts as freed space. No live cleanup is required to run the fixture acceptance tests.

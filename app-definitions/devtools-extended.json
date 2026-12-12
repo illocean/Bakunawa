@@ -77,6 +77,26 @@
     ]
   },
   {
+    "name": "hermes-pnpm-cache",
+    "process": null,
+    "category": "Dev Caches",
+    "locations": [
+      { "env": "LOCALAPPDATA", "path": "hermes/cache/pnpm" }
+    ]
+  },
+  {
+    "name": "hermes-tool-versions",
+    "process": null,
+    "category": "Dev Caches",
+    "locations": [
+      { "env": "LOCALAPPDATA", "path": "hermes/tools", "mode": "entry", "entryType": "directory", "entryPatterns": ["chromium-*"], "keepLatest": 1 },
+      { "env": "LOCALAPPDATA", "path": "hermes/tools", "mode": "entry", "entryType": "directory", "entryPatterns": ["node-*"], "keepLatest": 1 },
+      { "env": "LOCALAPPDATA", "path": "hermes/tools", "mode": "entry", "entryType": "directory", "entryPatterns": ["python-*"], "keepLatest": 1 },
+      { "env": "LOCALAPPDATA", "path": "hermes/tools", "mode": "entry", "entryType": "directory", "entryPatterns": ["npm-*"], "keepLatest": 1 },
+      { "env": "LOCALAPPDATA", "path": "hermes/tools", "mode": "entry", "entryType": "directory", "entryPatterns": ["uv-*"], "keepLatest": 1 }
+    ]
+  },
+  {
     "name": "codex-release-cache",
     "process": ["opencode"],
     "category": "Dev Caches",
